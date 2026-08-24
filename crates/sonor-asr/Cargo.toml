@@ -1,0 +1,10 @@
+[package]
+name = "sonor-asr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+whisper-rs = "0.16.0"
+anyhow = { workspace = true }

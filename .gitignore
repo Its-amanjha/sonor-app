@@ -27,3 +27,7 @@ src-tauri/gen/
 *.pem
 .superpowers/
 MEMORY.md
+
+# Benchmark audio: public clips are downloaded, private ones are personal
+bench/private/
+bench/data/

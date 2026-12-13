@@ -1,0 +1,10 @@
+[package]
+name = "sonor-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sonor-core = { path = "../sonor-core" }
+anyhow = { workspace = true }

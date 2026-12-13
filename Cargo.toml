@@ -6,6 +6,8 @@ members = [
     "crates/sonor-asr",
     "crates/sonor-cleanup",
     "crates/sonor-llm-worker",
+    "crates/sonor-platform",
+    "bench",
     "src-tauri",
 ]
 

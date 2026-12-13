@@ -12,3 +12,4 @@ pub use prompts::{PromptPreset, PromptStore};
 pub use settings::{CleanupMode, Settings};
 pub use snippets::{Snippet, SnippetStore};
 pub use stats::{HistoryItem, StatsStore, StatsSummary};
+pub use types::{AsrEngine, AudioClip, BarState, EngineEvent, LlmCleaner};

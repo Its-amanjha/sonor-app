@@ -19,18 +19,20 @@ impl SnippetStore {
     pub fn new() -> Self {
         Self {
             snippets: vec![
+                // The example expansions are fake, so they ship switched off. Users
+                // turn them on after replacing the placeholder text.
                 Snippet {
                     id: "default_email".to_string(),
                     trigger: "my email".to_string(),
                     expansion: "user@sonor.app".to_string(),
-                    enabled: true,
+                    enabled: false,
                     created_at: 0,
                 },
                 Snippet {
                     id: "default_meeting".to_string(),
                     trigger: "my meeting link".to_string(),
                     expansion: "https://meet.google.com/abc-defg-hij".to_string(),
-                    enabled: true,
+                    enabled: false,
                     created_at: 0,
                 },
             ],
@@ -72,8 +74,11 @@ impl SnippetStore {
     }
 
     /// Expand trigger keywords if present.
-    /// Checks for exact match (case-insensitive & stripped punctuation) first,
-    /// then replaces phrase occurrences.
+    ///
+    /// Checks for an exact match (case-insensitive, surrounding punctuation ignored)
+    /// first, then replaces every whole-word phrase occurrence in one left-to-right
+    /// pass. Matching walks the original text a character at a time, so letters that
+    /// change length when lowercased (such as `İ`) cannot shift or split a match.
     pub fn expand(&self, text: &str) -> String {
         let clean = text.trim();
         if clean.is_empty() {
@@ -90,31 +95,101 @@ impl SnippetStore {
             if !s.enabled {
                 continue;
             }
-            let s_trigger = s.trigger.trim().to_lowercase();
-            if normalized == s_trigger {
+            let trigger = s.trigger.trim();
+            if trigger.is_empty() {
+                continue;
+            }
+            if normalized == trigger.to_lowercase() {
                 return s.expansion.clone();
             }
         }
 
-        // Phrase replacement check
-        let mut result = text.to_string();
+        // Enabled snippets, as lowercase needles, longest trigger first.
+        let mut rules: Vec<(Vec<char>, String)> = Vec::new();
         for s in &self.snippets {
-            if !s.enabled || s.trigger.trim().is_empty() {
+            if !s.enabled {
                 continue;
             }
             let trigger = s.trigger.trim();
-            // Case-insensitive replacement
-            let lower_res = result.to_lowercase();
-            let lower_trigger = trigger.to_lowercase();
-            if let Some(idx) = lower_res.find(&lower_trigger) {
-                let mut replaced = String::new();
-                replaced.push_str(&result[..idx]);
-                replaced.push_str(&s.expansion);
-                replaced.push_str(&result[idx + trigger.len()..]);
-                result = replaced;
+            if trigger.is_empty() {
+                continue;
+            }
+            let needle: Vec<char> = trigger.to_lowercase().chars().collect();
+            if needle.is_empty() {
+                continue;
+            }
+            rules.push((needle, s.expansion.clone()));
+        }
+        if rules.is_empty() {
+            return text.to_string();
+        }
+        // Stable sort keeps the user's own order for triggers of the same length.
+        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0usize; // everything before this byte offset is already in `out`
+        let mut pos = 0usize; // current candidate start, always on a char boundary
+
+        while pos < text.len() {
+            let mut hit: Option<(usize, &str)> = None;
+            for (needle, expansion) in &rules {
+                if let Some(end) = match_at(text, pos, needle) {
+                    if is_word_boundary(text, pos, end) {
+                        hit = Some((end, expansion.as_str()));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((end, expansion)) = hit {
+                out.push_str(&text[copied..pos]);
+                out.push_str(expansion);
+                copied = end;
+                pos = end;
+                continue;
+            }
+
+            match text[pos..].chars().next() {
+                Some(c) => pos += c.len_utf8(),
+                None => break,
             }
         }
-
-        result
+        out.push_str(&text[copied..]);
+        out
     }
+}
+
+/// If the lowercase characters in `needle` match `text` starting at byte offset
+/// `pos`, return the byte offset just past the match in `text`.
+///
+/// Comparing character by character on the original text means a letter whose
+/// lowercase form is longer than itself (for example `İ`) cannot push the match
+/// off a character boundary.
+fn match_at(text: &str, pos: usize, needle: &[char]) -> Option<usize> {
+    let mut matched = 0usize;
+    for (offset, c) in text[pos..].char_indices() {
+        for lower in c.to_lowercase() {
+            if matched >= needle.len() || needle[matched] != lower {
+                return None;
+            }
+            matched += 1;
+            if matched == needle.len() {
+                return Some(pos + offset + c.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// True when the match `text[start..end]` sits on whole-word boundaries.
+fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = match text[..start].chars().next_back() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    };
+    let after_ok = match text[end..].chars().next() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    };
+    before_ok && after_ok
 }

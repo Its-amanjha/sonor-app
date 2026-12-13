@@ -142,3 +142,29 @@ fn existing_dictionary_json_still_loads() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+// --- Round 2: cases reported after testing the first fix ---
+
+#[test]
+fn entry_without_mishearings_still_fixes_the_spelling() {
+    let store = store_with(&[("PyTorch", &[])]);
+    assert_eq!(store.apply("i use pytorch"), "i use PyTorch");
+    assert_eq!(store.apply("PYTORCH is fast"), "PyTorch is fast");
+    assert_eq!(store.apply("pytorch"), "PyTorch");
+    assert_eq!(store.apply("pytorches"), "pytorches");
+}
+
+#[test]
+fn symbols_in_a_mishearing_must_match() {
+    let store = store_with(&[("C Sharp", &["C#"])]);
+    // Old code compared word tokens only, so "C#" matched a bare "c".
+    assert_eq!(store.apply("plan c is ready"), "plan c is ready");
+    assert_eq!(store.apply("I write C# daily"), "I write C Sharp daily");
+    assert_eq!(store.apply("the c# job"), "the C Sharp job");
+}
+
+#[test]
+fn symbols_in_a_mishearing_work_with_multi_word_entries() {
+    let store = store_with(&[("Node.js", &["node js"])]);
+    assert_eq!(store.apply("run node js now"), "run Node.js now");
+}

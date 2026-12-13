@@ -124,3 +124,56 @@ fn ordinary_words_containing_um_uh_or_like_are_untouched() {
         &changed[..changed.len().min(10)]
     );
 }
+
+// --- Round 2: cases reported after testing the first fix ---
+
+#[test]
+fn filler_punctuation_ends_the_sentence_it_was_spoken_in() {
+    let provider = RuleBasedProvider::new();
+    assert_eq!(
+        provider
+            .cleanup("That is all, um. Next topic.")
+            .unwrap(),
+        "That is all. Next topic."
+    );
+    assert_eq!(
+        provider.cleanup("Are you coming, uh?").unwrap(),
+        "Are you coming?"
+    );
+}
+
+#[test]
+fn word_after_a_removed_filler_starts_a_new_sentence() {
+    let provider = RuleBasedProvider::new();
+    assert_eq!(
+        provider.cleanup("Okay. Um, we should go.").unwrap(),
+        "Okay. We should go."
+    );
+    assert_eq!(
+        provider.cleanup("Done! uh, what next?").unwrap(),
+        "Done! What next?"
+    );
+}
+
+#[test]
+fn longer_hesitation_spellings_are_removed() {
+    let provider = RuleBasedProvider::new();
+    assert_eq!(provider.cleanup("Umm, I think so").unwrap(), "I think so");
+    assert_eq!(provider.cleanup("Ummm I think so").unwrap(), "I think so");
+    assert_eq!(provider.cleanup("well uhh maybe").unwrap(), "Well maybe");
+    assert_eq!(provider.cleanup("well uhm maybe").unwrap(), "Well maybe");
+    assert_eq!(provider.cleanup("Uhh, okay then").unwrap(), "Okay then");
+}
+
+#[test]
+fn uh_huh_is_not_a_filler() {
+    let provider = RuleBasedProvider::new();
+    assert_eq!(
+        provider.cleanup("Uh-huh, sure").unwrap(),
+        "Uh-huh, sure"
+    );
+    assert_eq!(
+        provider.cleanup("I said uh-huh twice").unwrap(),
+        "I said uh-huh twice"
+    );
+}

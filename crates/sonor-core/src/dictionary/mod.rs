@@ -58,105 +58,71 @@ impl DictionaryStore {
 
     /// Replace known mishearings with their correct spelling.
     ///
-    /// Matching is whole-word and case-insensitive. Multi-word entries work
-    /// ("pie torch" matches "Pie Torch"), the longest match wins, and a
-    /// replacement is never re-scanned, so one fix cannot trigger another.
+    /// Matching is whole-word and case-insensitive on letters; symbols and
+    /// punctuation inside a mishearing must match exactly, so "C#" never
+    /// matches a bare "c". Multi-word entries work ("pie torch" matches
+    /// "Pie Torch", with any whitespace between the words). The longest match
+    /// wins, and a replacement is never re-scanned, so one fix cannot trigger
+    /// another. An entry with no mishearings still fixes the spelling and
+    /// capitalization of its own word ("pytorch" -> "PyTorch").
     pub fn apply(&self, text: &str) -> String {
         if text.is_empty() {
             return String::new();
         }
 
-        // Flatten entries into (lowercased mishearing words, correct spelling) rules.
-        let mut rules: Vec<(Vec<String>, String)> = Vec::new();
+        let mut rules: Vec<(Vec<char>, String)> = Vec::new();
         for entry in &self.entries {
             let correct = entry.correct.trim();
             if correct.is_empty() {
                 continue;
             }
+            let mut added = false;
             for mishear in &entry.mishears {
-                let words: Vec<String> = split_words(mishear)
-                    .into_iter()
-                    .map(|w| w.to_lowercase())
-                    .collect();
-                if words.is_empty() {
+                let pattern: Vec<char> = mishear.trim().chars().collect();
+                if pattern.is_empty() {
                     continue;
                 }
-                rules.push((words, correct.to_string()));
+                rules.push((pattern, correct.to_string()));
+                added = true;
+            }
+            if !added {
+                let pattern: Vec<char> = correct.chars().collect();
+                rules.push((pattern, correct.to_string()));
             }
         }
         if rules.is_empty() {
             return text.to_string();
         }
 
-        // Longest match first: more words, then more characters.
-        rules.sort_by(|a, b| {
-            let a_chars: usize = a.0.iter().map(|w| w.chars().count()).sum();
-            let b_chars: usize = b.0.iter().map(|w| w.chars().count()).sum();
-            b.0.len()
-                .cmp(&a.0.len())
-                .then_with(|| b_chars.cmp(&a_chars))
-        });
-
-        let tokens = tokenize(text);
-        let word_tokens: Vec<usize> = tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.is_word)
-            .map(|(i, _)| i)
-            .collect();
-        let word_lower: Vec<String> = word_tokens
-            .iter()
-            .map(|&ti| tokens[ti].text.to_lowercase())
-            .collect();
+        // Longest match first.
+        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let mut out = String::with_capacity(text.len());
-        let mut token_i = 0usize; // cursor over tokens
-        let mut word_i = 0usize; // ordinal of the next word token
+        let mut pos = 0usize;
 
-        while token_i < tokens.len() {
-            if !tokens[token_i].is_word {
-                out.push_str(tokens[token_i].text);
-                token_i += 1;
+        while pos < text.len() {
+            let mut hit: Option<(usize, &str)> = None;
+            for (pattern, replacement) in &rules {
+                if let Some(end) = match_pattern_at(text, pos, pattern) {
+                    if is_word_boundary(text, pos, end) {
+                        hit = Some((end, replacement.as_str()));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((end, replacement)) = hit {
+                out.push_str(replacement);
+                pos = end;
                 continue;
             }
 
-            let mut matched: Option<usize> = None;
-            for (pattern, replacement) in &rules {
-                let n = pattern.len();
-                if word_i + n > word_lower.len() {
-                    continue;
+            match text[pos..].chars().next() {
+                Some(c) => {
+                    out.push(c);
+                    pos += c.len_utf8();
                 }
-                let words_match = pattern
-                    .iter()
-                    .zip(&word_lower[word_i..word_i + n])
-                    .all(|(want, have)| want == have);
-                // For multi-word mishearings, the words must be separated by plain
-                // whitespace, not punctuation: "pie torch" matches, "pie, torch" does not.
-                let joined_by_space = (0..n.saturating_sub(1)).all(|k| {
-                    let from = word_tokens[word_i + k] + 1;
-                    let to = word_tokens[word_i + k + 1];
-                    tokens[from..to]
-                        .iter()
-                        .all(|t| t.text.chars().all(|c| c.is_whitespace()))
-                });
-                if words_match && joined_by_space {
-                    out.push_str(replacement);
-                    matched = Some(n);
-                    break;
-                }
-            }
-
-            match matched {
-                Some(n) => {
-                    // Skip the matched words (and any separators swallowed between them).
-                    token_i = word_tokens[word_i + n - 1] + 1;
-                    word_i += n;
-                }
-                None => {
-                    out.push_str(tokens[token_i].text);
-                    token_i += 1;
-                    word_i += 1;
-                }
+                None => break,
             }
         }
 
@@ -164,43 +130,74 @@ impl DictionaryStore {
     }
 }
 
-struct Token<'a> {
-    is_word: bool,
-    text: &'a str,
-}
+/// If `pattern` matches the text starting at byte offset `pos`, return the byte
+/// offset just past the match in the text.
+///
+/// Letters are compared case-insensitively; symbols and punctuation must match
+/// exactly. A run of whitespace in the pattern matches one or more whitespace
+/// characters in the text, so "pie torch" also matches "pie  torch".
+fn match_pattern_at(text: &str, pos: usize, pattern: &[char]) -> Option<usize> {
+    let mut chars = text[pos..].char_indices().peekable();
+    let mut p = 0usize;
+    let mut end = pos;
 
-/// Split text into runs of word characters (letters and digits) and everything else.
-fn tokenize(text: &str) -> Vec<Token<'_>> {
-    let mut tokens: Vec<Token<'_>> = Vec::new();
-    let mut current: Option<(bool, usize)> = None;
-
-    for (idx, ch) in text.char_indices() {
-        let is_word = ch.is_alphanumeric();
-        match current {
-            None => current = Some((is_word, idx)),
-            Some((kind, start)) if kind != is_word => {
-                tokens.push(Token {
-                    is_word: kind,
-                    text: &text[start..idx],
-                });
-                current = Some((is_word, idx));
+    while p < pattern.len() {
+        let want = pattern[p];
+        if want.is_whitespace() {
+            let mut saw_whitespace = false;
+            while let Some(&(offset, c)) = chars.peek() {
+                if c.is_whitespace() {
+                    end = pos + offset + c.len_utf8();
+                    chars.next();
+                    saw_whitespace = true;
+                } else {
+                    break;
+                }
             }
-            _ => {}
+            if !saw_whitespace {
+                return None;
+            }
+            p += 1;
+            while p < pattern.len() && pattern[p].is_whitespace() {
+                p += 1;
+            }
+            continue;
         }
+
+        let (offset, c) = chars.next()?;
+        if !same_char(c, want) {
+            return None;
+        }
+        end = pos + offset + c.len_utf8();
+        p += 1;
     }
-    if let Some((kind, start)) = current {
-        tokens.push(Token {
-            is_word: kind,
-            text: &text[start..],
-        });
-    }
-    tokens
+
+    Some(end)
 }
 
-fn split_words(text: &str) -> Vec<&str> {
-    tokenize(text)
-        .into_iter()
-        .filter(|t| t.is_word)
-        .map(|t| t.text)
-        .collect()
+/// Compare two characters ignoring letter case, without confusing one letter
+/// for another that lowercases to a different length.
+fn same_char(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut a_lower = a.to_lowercase();
+    let mut b_lower = b.to_lowercase();
+    match (a_lower.next(), b_lower.next()) {
+        (Some(x), Some(y)) => x == y && a_lower.next().is_none() && b_lower.next().is_none(),
+        _ => false,
+    }
+}
+
+/// True when the match `text[start..end]` sits on whole-word boundaries.
+fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = match text[..start].chars().next_back() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    };
+    let after_ok = match text[end..].chars().next() {
+        Some(c) => !c.is_alphanumeric(),
+        None => true,
+    };
+    before_ok && after_ok
 }

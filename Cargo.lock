@@ -3377,6 +3377,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonor-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sonor-cleanup"
 version = "0.1.0"
 dependencies = [
@@ -3403,6 +3412,14 @@ dependencies = [
  "llama-cpp-2",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sonor-platform"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sonor-core",
 ]
 
 [[package]]

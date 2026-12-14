@@ -70,31 +70,37 @@ impl DictionaryStore {
             return String::new();
         }
 
+        // Mishearings first, then each entry's own spelling, so an explicit
+        // mishearing always wins over the self-spelling rule of the same length.
         let mut rules: Vec<(Vec<char>, String)> = Vec::new();
         for entry in &self.entries {
             let correct = entry.correct.trim();
             if correct.is_empty() {
                 continue;
             }
-            let mut added = false;
             for mishear in &entry.mishears {
                 let pattern: Vec<char> = mishear.trim().chars().collect();
                 if pattern.is_empty() {
                     continue;
                 }
                 rules.push((pattern, correct.to_string()));
-                added = true;
             }
-            if !added {
-                let pattern: Vec<char> = correct.chars().collect();
-                rules.push((pattern, correct.to_string()));
+        }
+        for entry in &self.entries {
+            let correct = entry.correct.trim();
+            if correct.is_empty() {
+                continue;
             }
+            // Every entry also fixes the spelling and capitalization of its own
+            // word, whether or not it has mishearings: "pytorch" -> "PyTorch".
+            let pattern: Vec<char> = correct.chars().collect();
+            rules.push((pattern, correct.to_string()));
         }
         if rules.is_empty() {
             return text.to_string();
         }
 
-        // Longest match first.
+        // Longest match first (stable, so mishearings stay ahead on ties).
         rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let mut out = String::with_capacity(text.len());

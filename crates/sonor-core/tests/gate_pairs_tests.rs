@@ -377,3 +377,56 @@ fn good_pairs_ordinary_cleanups_pass() {
         "Let's ship the release on Monday morning.",
     );
 }
+
+// --- Round 3: numbers are compared as whole numbers, with repeats counted ---
+
+#[test]
+fn bad_pairs_numbers_are_compared_as_whole_numbers() {
+    fail(
+        "Call 5 people",
+        "Call 15 people",
+        lost_entity,
+        "5 became 15",
+    );
+    fail(
+        "The total is 100 dollars",
+        "The total is 1000 dollars",
+        lost_entity,
+        "100 became 1000",
+    );
+    fail(
+        "Ring 555 and 555 again",
+        "Ring 555 again",
+        lost_entity,
+        "repeat dropped",
+    );
+    fail(
+        "We need 12 boxes",
+        "We need 2 boxes",
+        lost_entity,
+        "12 became 2",
+    );
+    fail(
+        "Room 30 is booked",
+        "Room 3 is booked",
+        lost_entity,
+        "30 became 3",
+    );
+    fail(
+        "Order 404 and 404 and 404",
+        "Order 404 and 404",
+        lost_entity,
+        "one repeat dropped",
+    );
+}
+
+#[test]
+fn good_pairs_numbers_stay_whole_and_complete() {
+    pass("Call 5 people", "Call 5 people");
+    pass("The total is 100 dollars.", "The total is $100 dollars.");
+    pass("Ring 555 and 555 again", "Ring 555 and 555 again");
+    pass("It costs 1,000 dollars", "It costs 1000 dollars");
+    pass("It costs 1000 dollars", "It costs 1,000 dollars");
+    pass("We need 12 boxes", "We need 12 boxes.");
+    pass("Order 404 and 404", "Order 404 and 404.");
+}

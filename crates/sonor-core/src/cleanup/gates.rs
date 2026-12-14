@@ -106,10 +106,19 @@ pub fn evaluate_gates(raw: &str, cleaned: &str) -> GateVerdict {
         }
     }
 
-    // 3. Numbers of any length stay.
-    for number in numbers_in(raw) {
-        if !cleaned.contains(&number) {
-            return GateVerdict::Fail(GateReason::LostEntity(number));
+    // 3. Numbers of any length stay. Whole numbers are compared whole, never as
+    //    substrings, and a repeated number must be repeated again (5 is not 15,
+    //    100 is not 1000, and two 404s are not one 404).
+    let raw_numbers = numbers_in(raw);
+    if !raw_numbers.is_empty() {
+        let mut remaining = numbers_in(cleaned);
+        for number in raw_numbers {
+            match remaining.iter().position(|n| *n == number) {
+                Some(pos) => {
+                    remaining.remove(pos);
+                }
+                None => return GateVerdict::Fail(GateReason::LostEntity(number)),
+            }
         }
     }
 
@@ -198,16 +207,28 @@ fn starts_with_question_word(text_lc: &str) -> bool {
     QUESTION_STARTS.contains(&first)
 }
 
-/// Every run of digits in the text, in order.
+/// Every whole number in the text, in order, normalised to its digits.
+///
+/// Thousands separators and decimal points between digits are dropped, so
+/// "1,000" and "1000" compare equal, while "5" and "15" stay different.
 fn numbers_in(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut current = String::new();
-    for c in text.chars() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
         if c.is_ascii_digit() {
             current.push(c);
+        } else if matches!(c, ',' | '.')
+            && !current.is_empty()
+            && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+        {
+            // Separator inside a number: skip it.
         } else if !current.is_empty() {
             out.push(std::mem::take(&mut current));
         }
+        i += 1;
     }
     if !current.is_empty() {
         out.push(current);

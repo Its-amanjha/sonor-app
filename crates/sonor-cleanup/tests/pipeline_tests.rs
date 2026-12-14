@@ -155,7 +155,7 @@ fn rules_mode_never_calls_the_llm() {
 }
 
 #[test]
-fn dictionary_runs_before_snippets_and_cleanup() {
+fn dictionary_fixes_the_word_before_snippets_expand() {
     let context = with_snippet(with_dictionary(ctx(CleanupMode::RulesOnly), "my email", "my e mail"), "my email", "me@example.com");
     let out = process("um, write to my e mail", LOUD, &context, None);
     assert_eq!(out.text, "Write to me@example.com");
@@ -346,4 +346,88 @@ fn process_handles_ten_thousand_words() {
     let out = process(&raw, LOUD, &ctx(CleanupMode::RulesOnly), None);
     assert!(out.text.contains("4242"));
     assert!(!out.text.to_lowercase().contains(" um "));
+}
+
+// --- Round 3: cases reported after testing the round 2 fix ---
+
+#[test]
+fn unclosed_bracket_keeps_the_rest_of_the_text() {
+    assert_eq!(
+        filter_silence("set array [ zero and then save the file", LOUD),
+        "set array [ zero and then save the file"
+    );
+    let out = process(
+        "set array [ zero and then save the file",
+        LOUD,
+        &ctx(CleanupMode::RulesOnly),
+        None,
+    );
+    assert_eq!(out.text, "Set array [ zero and then save the file");
+}
+
+#[test]
+fn code_brackets_are_not_noise() {
+    assert_eq!(filter_silence("use items[0] here", LOUD), "use items[0] here");
+    let out = process("use items[0] here", LOUD, &ctx(CleanupMode::RulesOnly), None);
+    assert_eq!(out.text, "Use items[0] here");
+    assert_eq!(
+        filter_silence("see [Note] and array[1]", LOUD),
+        "see [Note] and array[1]"
+    );
+}
+
+#[test]
+fn line_breaks_survive_the_silence_step() {
+    assert_eq!(
+        filter_silence("first line\nsecond line", LOUD),
+        "first line\nsecond line"
+    );
+    let out = process("first line\nsecond line", LOUD, &ctx(CleanupMode::Raw), None);
+    assert_eq!(out.text, "first line\nsecond line");
+    assert_eq!(
+        filter_silence("[Music]\nhello\n\nworld", LOUD),
+        "hello\n\nworld"
+    );
+    assert_eq!(
+        filter_silence("first line\r\nsecond line", LOUD),
+        "first line\r\nsecond line"
+    );
+}
+
+#[test]
+fn snippet_text_is_pasted_exactly_as_saved() {
+    let context = with_snippet(ctx(CleanupMode::RulesOnly), "my site", "https://example.com/a");
+    let out = process("um, my site", LOUD, &context, None);
+    assert_eq!(out.text, "https://example.com/a");
+
+    let context = with_snippet(ctx(CleanupMode::RulesOnly), "my email", "sam@example.com");
+    let out = process("my email", LOUD, &context, None);
+    assert_eq!(out.text, "sam@example.com");
+
+    let context = with_snippet(ctx(CleanupMode::RulesOnly), "table", "a  |  b");
+    let out = process("table, um, c", LOUD, &context, None);
+    assert_eq!(out.text, "a  |  b, c");
+}
+
+#[test]
+fn llm_output_that_drops_a_snippet_trigger_is_rejected() {
+    let context = with_snippet(ctx(CleanupMode::Local), "my email", "sam@example.com");
+    let mut llm = FixedLlm::ok("Send it there.");
+    let out = process("send it to my email", LOUD, &context, Some(&mut llm));
+    assert!(out.used_fallback);
+    assert_eq!(out.text, "Send it to sam@example.com");
+}
+
+#[test]
+fn llm_output_that_keeps_the_trigger_is_accepted_and_expanded_last() {
+    let context = with_snippet(ctx(CleanupMode::Local), "my email", "sam@example.com");
+    let mut llm = FixedLlm::ok("Send it to my email, please.");
+    let out = process(
+        "um, send it to my email please",
+        LOUD,
+        &context,
+        Some(&mut llm),
+    );
+    assert!(!out.used_fallback);
+    assert_eq!(out.text, "Send it to sam@example.com, please.");
 }

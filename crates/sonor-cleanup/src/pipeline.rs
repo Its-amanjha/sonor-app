@@ -94,95 +94,91 @@ pub struct PipelineOutput {
 
 /// Turn a raw transcript into the text that gets pasted.
 ///
-/// Order: silence check, dictionary, snippets, cleanup for the chosen mode,
-/// safety check. Never panics and never calls the model outside Local mode.
+/// Order: silence check, dictionary, cleanup for the chosen mode, safety check,
+/// snippets. Snippets are expanded last so the text the user saved is pasted
+/// exactly, without the cleaner touching it. Never panics and never calls the
+/// model outside Local mode.
 pub fn process(
     raw: &str,
     clip_peak_rms: f32,
     ctx: &PipelineContext,
     llm: Option<&mut dyn LlmCleaner>,
 ) -> PipelineOutput {
+    let empty = || PipelineOutput {
+        text: String::new(),
+        used_fallback: false,
+    };
+
     // 1. Silence check: bracketed noise always goes, invented phrases go only
     //    when the clip was near silent.
     let after_silence = filter_silence(raw, clip_peak_rms);
     if after_silence.trim().is_empty() {
-        return PipelineOutput {
-            text: String::new(),
-            used_fallback: false,
-        };
+        return empty();
     }
 
     // 2. Dictionary: fix known mishearings.
     let after_dictionary = ctx.dictionary.apply(&after_silence);
-
-    // 3. Snippets: expand saved triggers.
-    let prepared = ctx.snippets.expand(&after_dictionary);
-    let prepared = prepared.trim().to_string();
+    let prepared = after_dictionary.trim().to_string();
     if prepared.is_empty() {
-        return PipelineOutput {
-            text: String::new(),
-            used_fallback: false,
-        };
+        return empty();
     }
 
-    // 4. Cleanup for the chosen mode, then 5. the safety check on any model
+    // 3. Cleanup for the chosen mode, then 4. the safety check on any model
     //    output (rejected output falls back to the rules).
-    match ctx.mode {
-        CleanupMode::Raw => PipelineOutput {
-            text: prepared,
-            used_fallback: false,
-        },
-        CleanupMode::RulesOnly => PipelineOutput {
-            text: rules_cleanup(&prepared),
-            used_fallback: false,
-        },
+    let (cleaned, used_fallback) = match ctx.mode {
+        CleanupMode::Raw => (prepared.clone(), false),
+        CleanupMode::RulesOnly => (rules_cleanup(&prepared), false),
         CleanupMode::OpenAi | CleanupMode::Anthropic => {
             // Remote cleanup is not built yet: use the rules and say so.
-            PipelineOutput {
-                text: rules_cleanup(&prepared),
-                used_fallback: true,
-            }
+            (rules_cleanup(&prepared), true)
         }
         CleanupMode::Local => {
             if ctx.level.bypasses_llm() {
-                return PipelineOutput {
-                    text: rules_cleanup(&prepared),
-                    used_fallback: false,
-                };
-            }
-            match llm {
-                Some(cleaner) => {
-                    let prompt = build_system_prompt(ctx);
-                    match cleaner.transform(&prompt, &prepared) {
-                        Ok(candidate) => {
-                            let candidate = candidate.trim().to_string();
-                            let accepted = !candidate.is_empty()
-                                && evaluate_gates(&prepared, &candidate).passed();
-                            if accepted {
-                                PipelineOutput {
-                                    text: candidate,
-                                    used_fallback: false,
-                                }
-                            } else {
-                                PipelineOutput {
-                                    text: rules_cleanup(&prepared),
-                                    used_fallback: true,
+                (rules_cleanup(&prepared), false)
+            } else {
+                match llm {
+                    Some(cleaner) => {
+                        let prompt = build_system_prompt(ctx);
+                        match cleaner.transform(&prompt, &prepared) {
+                            Ok(candidate) => {
+                                let candidate = candidate.trim().to_string();
+                                let accepted = !candidate.is_empty()
+                                    && evaluate_gates(&prepared, &candidate).passed()
+                                    && !lost_snippet_trigger(&prepared, &candidate, ctx);
+                                if accepted {
+                                    (candidate, false)
+                                } else {
+                                    (rules_cleanup(&prepared), true)
                                 }
                             }
+                            Err(_) => (rules_cleanup(&prepared), true),
                         }
-                        Err(_) => PipelineOutput {
-                            text: rules_cleanup(&prepared),
-                            used_fallback: true,
-                        },
                     }
+                    None => (rules_cleanup(&prepared), true),
                 }
-                None => PipelineOutput {
-                    text: rules_cleanup(&prepared),
-                    used_fallback: true,
-                },
             }
         }
+    };
+
+    // 5. Snippets last: the saved expansion is pasted exactly as written.
+    PipelineOutput {
+        text: ctx.snippets.expand(&cleaned),
+        used_fallback,
     }
+}
+
+/// True when the model dropped a snippet trigger that was in its input.
+/// Without the trigger the user's saved text would never be inserted.
+fn lost_snippet_trigger(before: &str, after: &str, ctx: &PipelineContext) -> bool {
+    let before_lc = before.to_lowercase();
+    let after_lc = after.to_lowercase();
+    ctx.snippets.snippets.iter().any(|s| {
+        if !s.enabled {
+            return false;
+        }
+        let trigger = s.trigger.trim().to_lowercase();
+        !trigger.is_empty() && before_lc.contains(&trigger) && !after_lc.contains(&trigger)
+    })
 }
 
 /// True when the clip's loudest level is too quiet to be real speech.
@@ -227,48 +223,83 @@ fn build_system_prompt(ctx: &PipelineContext) -> String {
     }
 }
 
-/// Remove `[ ... ]` segments and starred or parenthesised noise markers, then
-/// squeeze the leftover whitespace into single spaces.
+/// Remove `[...]`, `(...)` and `*...*` segments whose content is a known noise
+/// word. Brackets that hold real content, or that never close, are left alone.
+/// Line breaks are kept.
 fn strip_bracketed_noise(text: &str) -> String {
-    let mut kept = String::with_capacity(text.len());
-    let mut chars = text.chars();
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        // Keep Windows line endings intact.
+        let (line, has_cr) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
+        let cleaned = clean_noise_line(line);
+        if cleaned.is_empty() && !line.trim().is_empty() {
+            // The line was nothing but noise, so drop it.
+            continue;
+        }
+        if has_cr {
+            lines.push(format!("{cleaned}\r"));
+        } else {
+            lines.push(cleaned);
+        }
+    }
+    lines.join("\n")
+}
 
-    while let Some(c) = chars.next() {
-        match c {
-            '[' => {
-                // Everything up to the closing bracket is noise.
-                for inner in chars.by_ref() {
-                    if inner == ']' {
-                        break;
-                    }
-                }
-                kept.push(' ');
+/// Clean one line: drop noise markers and squeeze the leftover spaces.
+fn clean_noise_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut kept = String::with_capacity(line.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        let closer = match c {
+            '[' => Some(']'),
+            '(' => Some(')'),
+            '*' => Some('*'),
+            _ => None,
+        };
+
+        let closer = match closer {
+            Some(closer) => closer,
+            None => {
+                kept.push(c);
+                i += 1;
+                continue;
             }
-            '(' | '*' => {
-                let closer = if c == '(' { ')' } else { '*' };
-                let mut inner = String::new();
-                let mut closed = false;
-                for n in chars.by_ref() {
-                    if n == closer {
-                        closed = true;
-                        break;
-                    }
-                    inner.push(n);
-                }
-                if closed && is_noise_word(&inner) {
+        };
+
+        // Find the closing marker on this line.
+        let mut close = None;
+        let mut j = i + 1;
+        while j < chars.len() {
+            if chars[j] == closer {
+                close = Some(j);
+                break;
+            }
+            j += 1;
+        }
+
+        match close {
+            Some(close) => {
+                let inner: String = chars[i + 1..close].iter().collect();
+                if is_noise_word(&inner) {
                     kept.push(' ');
                 } else {
-                    kept.push(c);
-                    kept.push_str(&inner);
-                    if closed {
-                        kept.push(closer);
+                    for &k in &chars[i..=close] {
+                        kept.push(k);
                     }
                 }
+                i = close + 1;
             }
-            ']' => {
-                // Stray closing bracket: drop it.
+            None => {
+                // Never closed: keep the rest of the line exactly as spoken.
+                kept.push(c);
+                i += 1;
             }
-            _ => kept.push(c),
         }
     }
 
@@ -277,7 +308,9 @@ fn strip_bracketed_noise(text: &str) -> String {
 
 fn is_noise_word(inner: &str) -> bool {
     let normalized = normalize_phrase(inner);
-    NOISE_WORDS.iter().any(|w| *w == normalized)
+    NOISE_WORDS
+        .iter()
+        .any(|w| normalize_phrase(w) == normalized)
 }
 
 /// Lowercase, keep only letters and digits, and collapse whitespace.

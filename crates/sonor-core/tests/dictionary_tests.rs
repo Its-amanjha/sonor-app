@@ -168,3 +168,13 @@ fn symbols_in_a_mishearing_work_with_multi_word_entries() {
     let store = store_with(&[("Node.js", &["node js"])]);
     assert_eq!(store.apply("run node js now"), "run Node.js now");
 }
+
+// --- Round 3: an entry with mishearings also fixes its own spelling ---
+
+#[test]
+fn entry_with_mishearings_also_fixes_its_own_spelling() {
+    let store = store_with(&[("PyTorch", &["pie torch"])]);
+    assert_eq!(store.apply("i use pytorch"), "i use PyTorch");
+    assert_eq!(store.apply("pytorch and pie torch"), "PyTorch and PyTorch");
+    assert_eq!(store.apply("PYTORCH"), "PyTorch");
+}

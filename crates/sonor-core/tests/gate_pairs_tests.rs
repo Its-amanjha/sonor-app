@@ -430,3 +430,13 @@ fn good_pairs_numbers_stay_whole_and_complete() {
     pass("We need 12 boxes", "We need 12 boxes.");
     pass("Order 404 and 404", "Order 404 and 404.");
 }
+
+#[test]
+fn bad_pairs_decimal_points_are_kept() {
+    fail(
+        "Set the gain to 3.5 for this track.",
+        "Set the gain to 35 for this track.",
+        lost_entity,
+        "3.5 became 35",
+    );
+}

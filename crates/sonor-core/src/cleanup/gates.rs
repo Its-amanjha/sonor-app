@@ -209,8 +209,8 @@ fn starts_with_question_word(text_lc: &str) -> bool {
 
 /// Every whole number in the text, in order, normalised to its digits.
 ///
-/// Thousands separators and decimal points between digits are dropped, so
-/// "1,000" and "1000" compare equal, while "5" and "15" stay different.
+/// Thousands separators are dropped, so "1,000" and "1000" compare equal.
+/// Decimal points stay, so "3.5" and "35" are different.
 fn numbers_in(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -224,7 +224,10 @@ fn numbers_in(text: &str) -> Vec<String> {
             && !current.is_empty()
             && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
         {
-            // Separator inside a number: skip it.
+            // Drop a thousands separator, keep a decimal point.
+            if c == '.' {
+                current.push(c);
+            }
         } else if !current.is_empty() {
             out.push(std::mem::take(&mut current));
         }

@@ -1,7 +1,22 @@
+//! Prompt presets, saved safely.
+//!
+//! Saves are atomic and an unreadable `prompts.json` is copied to
+//! `prompts.broken.json` before the built-in presets are used.
+
 use std::path::Path;
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{quarantine_broken, write_atomic, LoadStatus};
+
+const DEFAULT_PRESET_NAME: &str = "Clean & Polished";
+const DEFAULT_PRESET_DESCRIPTION: &str =
+    "Removes filler words, false starts, and stutters while preserving your natural voice.";
+const DEFAULT_SYSTEM_PROMPT: &str = "You are an intelligent voice dictation assistant. Clean up verbal fillers (um, uh, like, you know), repetitions, and false starts. Preserve the speaker's original intent, tone, vocabulary, and meaning exactly. Output ONLY the cleaned transcript with proper punctuation and capitalization.";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct PromptPreset {
     pub id: String,
     pub name: String,
@@ -11,10 +26,55 @@ pub struct PromptPreset {
     pub is_builtin: bool,
 }
 
+impl Default for PromptPreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            system_prompt: String::new(),
+            category: "style".to_string(),
+            is_builtin: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PromptStore {
     pub active_prompt_id: String,
     pub presets: Vec<PromptPreset>,
+}
+
+/// Result of [`PromptStore::load_checked`].
+#[derive(Debug, Clone)]
+pub struct PromptLoad {
+    pub store: PromptStore,
+    pub status: LoadStatus,
+}
+
+impl PromptLoad {
+    /// A short sentence the user can see, or `None` when all is well.
+    pub fn warning(&self) -> Option<String> {
+        match &self.status {
+            LoadStatus::Loaded | LoadStatus::Missing => None,
+            LoadStatus::Recovered {
+                backup: Some(path),
+                reason,
+            } => Some(format!(
+                "prompts.json could not be used ({}). The built-in presets are in use and the old file was copied to {}.",
+                reason,
+                path.display()
+            )),
+            LoadStatus::Recovered {
+                backup: None,
+                reason,
+            } => Some(format!(
+                "prompts.json could not be used ({}). The built-in presets are in use and the old file could not be copied.",
+                reason
+            )),
+        }
+    }
 }
 
 impl Default for PromptStore {
@@ -30,9 +90,9 @@ impl PromptStore {
             presets: vec![
                 PromptPreset {
                     id: "default".to_string(),
-                    name: "Clean & Polished".to_string(),
-                    description: "Removes filler words, false starts, and stutters while preserving your natural voice.".to_string(),
-                    system_prompt: "You are an intelligent voice dictation assistant. Clean up verbal fillers (um, uh, like, you know), repetitions, and false starts. Preserve the speaker's original intent, tone, vocabulary, and meaning exactly. Output ONLY the cleaned transcript with proper punctuation and capitalization.".to_string(),
+                    name: DEFAULT_PRESET_NAME.to_string(),
+                    description: DEFAULT_PRESET_DESCRIPTION.to_string(),
+                    system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
                     category: "style".to_string(),
                     is_builtin: true,
                 },
@@ -80,31 +140,64 @@ impl PromptStore {
         }
     }
 
+    /// Load the presets, or the built-in ones. A damaged file is copied to
+    /// `prompts.broken.json` first. Use [`PromptStore::load_checked`] to learn
+    /// about a damaged file.
     pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(store) = serde_json::from_str::<PromptStore>(&content) {
-                return store;
+        Self::load_checked(path).store
+    }
+
+    pub fn load_checked(path: &Path) -> PromptLoad {
+        let (mut store, status) = match std::fs::read_to_string(path) {
+            Ok(content) => match serde_json::from_str::<PromptStore>(&content) {
+                Ok(store) => (store, LoadStatus::Loaded),
+                Err(_) => (Self::new(), Self::recover(path, "invalid JSON")),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (Self::new(), LoadStatus::Missing)
             }
+            Err(_) => (Self::new(), Self::recover(path, "file could not be read")),
+        };
+        store.repair();
+        PromptLoad { store, status }
+    }
+
+    fn recover(path: &Path, reason: &str) -> LoadStatus {
+        LoadStatus::Recovered {
+            backup: quarantine_broken(path).ok(),
+            reason: reason.to_string(),
         }
-        let store = Self::new();
-        let _ = store.save(path);
-        store
+    }
+
+    /// Fill in a missing active id or an empty preset list, so the store is
+    /// always usable.
+    pub fn repair(&mut self) {
+        if self.presets.is_empty() {
+            self.presets = Self::new().presets;
+        }
+        if !self.presets.iter().any(|p| p.id == self.active_prompt_id) {
+            self.active_prompt_id = self
+                .presets
+                .iter()
+                .find(|p| p.id == "default")
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| self.presets[0].id.clone());
+        }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        write_atomic(path, json.as_bytes())?;
         Ok(())
     }
 
+    /// The active preset. Never panics, even when the list is empty.
     pub fn get_active_prompt(&self) -> &PromptPreset {
         self.presets
             .iter()
             .find(|p| p.id == self.active_prompt_id)
-            .unwrap_or(&self.presets[0])
+            .or_else(|| self.presets.first())
+            .unwrap_or_else(|| fallback_preset())
     }
 
     pub fn set_active(&mut self, id: String) -> bool {
@@ -137,5 +230,141 @@ impl PromptStore {
             self.active_prompt_id = "default".to_string();
         }
         self.presets.len() < initial_len
+    }
+}
+
+/// The built-in "Clean & Polished" preset, used when the store has no presets
+/// at all.
+fn fallback_preset() -> &'static PromptPreset {
+    static FALLBACK: OnceLock<PromptPreset> = OnceLock::new();
+    FALLBACK.get_or_init(|| PromptPreset {
+        id: "default".to_string(),
+        name: DEFAULT_PRESET_NAME.to_string(),
+        description: DEFAULT_PRESET_DESCRIPTION.to_string(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+        category: "style".to_string(),
+        is_builtin: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "sonor-prompts-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self { path }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn missing_file_gives_builtins() {
+        let dir = TempDir::new();
+        let load = PromptStore::load_checked(&dir.file("prompts.json"));
+        assert_eq!(load.status, LoadStatus::Missing);
+        assert!(!load.store.presets.is_empty());
+        assert_eq!(load.store.active_prompt_id, "default");
+        assert!(load.warning().is_none());
+    }
+
+    #[test]
+    fn broken_file_is_copied_and_builtins_are_used() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        let cut = r#"{"active_prompt_id": "executive", "presets": [{"id": "exec"#;
+        std::fs::write(&path, cut).unwrap();
+
+        let load = PromptStore::load_checked(&path);
+        assert!(load.status.is_recovered());
+        assert!(load.warning().unwrap().contains("prompts.broken.json"));
+        assert_eq!(
+            std::fs::read_to_string(dir.file("prompts.broken.json")).unwrap(),
+            cut
+        );
+        // The damaged file is not overwritten behind the user's back.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+        assert_eq!(load.store.active_prompt_id, "default");
+    }
+
+    #[test]
+    fn old_preset_without_is_builtin_still_loads() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        std::fs::write(
+            &path,
+            r#"{"active_prompt_id": "mine", "presets": [
+                {"id": "mine", "name": "Mine", "description": "d", "system_prompt": "do it", "category": "style"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let load = PromptStore::load_checked(&path);
+        assert_eq!(load.status, LoadStatus::Loaded);
+        assert_eq!(load.store.presets.len(), 1);
+        assert!(!load.store.presets[0].is_builtin);
+        assert_eq!(load.store.get_active_prompt().system_prompt, "do it");
+    }
+
+    #[test]
+    fn empty_preset_list_is_repaired() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        std::fs::write(&path, r#"{"presets": []}"#).unwrap();
+
+        let load = PromptStore::load_checked(&path);
+        assert!(!load.store.presets.is_empty());
+        assert_eq!(load.store.active_prompt_id, "default");
+        // No panic on the dictation path.
+        let _ = load.store.get_active_prompt();
+    }
+
+    #[test]
+    fn get_active_prompt_never_panics_on_a_hand_built_store() {
+        let mut store = PromptStore::new();
+        store.presets.clear();
+        assert_eq!(store.get_active_prompt().id, "default");
+    }
+
+    #[test]
+    fn save_round_trip_leaves_no_temp_files() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        let mut store = PromptStore::new();
+        store.set_active("bullets".to_string());
+        store.save(&path).unwrap();
+
+        let names: Vec<String> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["prompts.json".to_string()]);
+
+        let load = PromptStore::load_checked(&path);
+        assert_eq!(load.status, LoadStatus::Loaded);
+        assert_eq!(load.store.active_prompt_id, "bullets");
+        assert_eq!(load.store.presets.len(), PromptStore::new().presets.len());
     }
 }

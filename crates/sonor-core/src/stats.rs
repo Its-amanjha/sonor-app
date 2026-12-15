@@ -14,8 +14,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{
-    broken_candidates, mark_needs_backup, quarantine_broken, read_text_with_retry,
-    redact_json_field, write_atomic, LoadStatus,
+    broken_candidates, mark_needs_backup, quarantine_broken, read_text_with_retry, write_atomic,
+    LoadStatus,
 };
 
 const TYPING_WPM_BASELINE: f64 = 45.0;
@@ -115,27 +115,58 @@ impl StatsLoad {
     }
 }
 
-/// Delete the dictated text from `stats.broken.json` and its numbered copies.
+/// Delete the damaged-file backups of `path`, and leftover temp files from an
+/// interrupted save.
 ///
 /// Use this together with [`StatsStore::clear_history`], which clears the live
-/// store, then save the store. Without this, the text would stay in the
-/// damaged-file backups. Returns the number of files that changed.
+/// store, then save the store. The damaged backups can still hold the dictated
+/// text and the app names, and editing the text out of a damaged file can miss
+/// it, so the files are deleted:
+///
+/// - `stats.broken.json`, `stats.2.broken.json`, ...
+/// - `.stats.json.tmp-*` in the same folder
+///
+/// No other file is touched. Returns the number of deleted files, and an error
+/// when one of them cannot be deleted.
 pub fn clear_history_files(path: &Path) -> std::io::Result<usize> {
-    let mut changed = 0;
+    let mut deleted = 0;
+
     for candidate in broken_candidates(path) {
-        let raw = match std::fs::read(&candidate) {
-            Ok(raw) => raw,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+        match std::fs::remove_file(&candidate) {
+            Ok(()) => deleted += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
-        };
-        let text = String::from_utf8_lossy(&raw);
-        let (clean, hits) = redact_json_field(&text, "text", "");
-        if hits > 0 && clean != text {
-            write_atomic(&candidate, clean.as_bytes())?;
-            changed += 1;
         }
     }
-    Ok(changed)
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_prefix = format!(".{}.tmp-", file_stem_with_ext(path));
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(deleted),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&tmp_prefix) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => deleted += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(deleted)
+}
+
+/// `stats.json` stays `stats.json`: the temp file uses the full file name.
+fn file_stem_with_ext(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string())
 }
 
 pub fn count_words(text: &str) -> u32 {
@@ -246,7 +277,7 @@ impl StatsStore {
     /// stay. Returns the number of records that had text.
     ///
     /// This works on the store in memory only. Call [`clear_history_files`]
-    /// with the same path to also scrub the damaged-file backups, then
+    /// with the same path to also delete the damaged-file backups, then
     /// [`StatsStore::save`].
     pub fn clear_history(&mut self) -> usize {
         let mut cleared = 0;
@@ -709,30 +740,52 @@ mod tests {
         );
     }
 
+    // --- Round 3: clear history by deleting the damaged backups ----------
+
     #[test]
-    fn clear_history_removes_text_from_broken_backups() {
+    fn clear_history_deletes_damaged_backups_and_leftover_temp_files() {
         let dir = TempDir::new();
         let path = dir.file("stats.json");
-        std::fs::write(&path, r#"{"sessions": [{"text": "my secret words", "words": 3"#).unwrap();
+
+        // The damage is an unescaped quote inside the text, and the record has
+        // an app name. Editing text out of such a file can miss it.
+        std::fs::write(
+            &path,
+            r#"{"sessions": [{"text": "my "secret" words", "app": "Notepad.exe", "words": 3"#,
+        )
+        .unwrap();
         assert!(StatsStore::load_checked(&path).status.is_recovered());
         let first = dir.file("stats.broken.json");
-        assert!(std::fs::read_to_string(&first).unwrap().contains("my secret words"));
+        assert!(first.exists());
 
         // A second, different damaged file gets the numbered copy.
         std::fs::write(&path, r#"{"sessions": [{"text": "another note"#).unwrap();
         assert!(StatsStore::load_checked(&path).status.is_recovered());
         let second = dir.file("stats.2.broken.json");
-        assert!(std::fs::read_to_string(&second).unwrap().contains("another note"));
+        assert!(second.exists());
 
-        assert_eq!(clear_history_files(&path).unwrap(), 2);
-        let a = std::fs::read_to_string(&first).unwrap();
-        let b = std::fs::read_to_string(&second).unwrap();
-        assert!(!a.contains("secret"), "text stayed in {a}");
-        assert!(!b.contains("another note"), "text stayed in {b}");
-        // The copies are still there, with the other fields.
-        assert!(a.contains("words"));
-        assert!(first.exists() && second.exists());
-        // Nothing left to scrub.
+        // Leftover temp files from an interrupted save.
+        let tmp_a = dir.file(".stats.json.tmp-1234-0");
+        let tmp_b = dir.file(".stats.json.tmp-1234-1");
+        std::fs::write(&tmp_a, r#"{"sessions": [{"text": "my "secret" words"#).unwrap();
+        std::fs::write(&tmp_b, "half a write").unwrap();
+
+        // Other files in the folder must stay.
+        let other = dir.file("stats-old.json");
+        let other_tmp = dir.file(".other.json.tmp-1234-0");
+        std::fs::write(&other, "keep me").unwrap();
+        std::fs::write(&other_tmp, "keep me too").unwrap();
+
+        assert_eq!(clear_history_files(&path).unwrap(), 4);
+        assert_eq!(
+            dir_entries(&dir.path),
+            vec![
+                ".other.json.tmp-1234-0".to_string(),
+                "stats-old.json".to_string(),
+                "stats.json".to_string(),
+            ]
+        );
+        // Nothing left to delete.
         assert_eq!(clear_history_files(&path).unwrap(), 0);
     }
 
@@ -740,6 +793,25 @@ mod tests {
     fn clear_history_files_is_quiet_without_backups() {
         let dir = TempDir::new();
         assert_eq!(clear_history_files(&dir.file("stats.json")).unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_history_files_reports_a_file_it_cannot_delete() {
+        let dir = TempDir::new();
+        let path = dir.file("stats.json");
+        std::fs::write(&path, r#"{"sessions": [{"words": 3"#).unwrap();
+        assert!(StatsStore::load_checked(&path).status.is_recovered());
+
+        // A folder sits where a numbered backup would be, so it cannot be
+        // deleted as a file.
+        let blocked = dir.file("stats.2.broken.json");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir_all(blocked.join("child")).unwrap();
+
+        let err = clear_history_files(&path).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(blocked.is_dir(), "the folder was removed");
+        assert!(!dir.file("stats.broken.json").exists(), "the first backup stayed");
     }
 
     #[test]

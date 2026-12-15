@@ -513,6 +513,42 @@ mod tests {
         names
     }
 
+    /// A locked file must not lose the settings. The load retries, and it
+    /// succeeds when the lock is released during the retries.
+    #[cfg(windows)]
+    #[test]
+    fn load_succeeds_when_a_windows_lock_is_released_during_the_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        Settings::default().save(&path).unwrap();
+
+        // share_mode(0): no other open may read, write or delete the file.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("lock the file");
+        assert!(
+            std::fs::read(&path).is_err(),
+            "the lock does not block a read"
+        );
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(lock);
+        });
+
+        let load = Settings::load_checked(&path);
+        release.join().unwrap();
+
+        assert_eq!(load.status, LoadStatus::Loaded);
+        assert_eq!(load.settings, Settings::default());
+        // The retry made no backup of a file that was only locked.
+        assert_eq!(dir_entries(&dir.path), vec!["settings.json".to_string()]);
+    }
+
     #[test]
     fn missing_file_uses_defaults() {
         let dir = TempDir::new();

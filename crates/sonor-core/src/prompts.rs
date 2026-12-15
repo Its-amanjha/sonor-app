@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{quarantine_broken, write_atomic, LoadStatus};
+use crate::settings::{mark_needs_backup, quarantine_broken, read_text_with_retry, write_atomic, LoadStatus};
 
 const DEFAULT_PRESET_NAME: &str = "Clean & Polished";
 const DEFAULT_PRESET_DESCRIPTION: &str =
@@ -148,7 +148,7 @@ impl PromptStore {
     }
 
     pub fn load_checked(path: &Path) -> PromptLoad {
-        let (mut store, status) = match std::fs::read_to_string(path) {
+        let (mut store, status) = match read_text_with_retry(path) {
             Ok(content) => match serde_json::from_str::<PromptStore>(&content) {
                 Ok(store) => (store, LoadStatus::Loaded),
                 Err(_) => (Self::new(), Self::recover(path, "invalid JSON")),
@@ -163,8 +163,16 @@ impl PromptStore {
     }
 
     fn recover(path: &Path, reason: &str) -> LoadStatus {
+        let backup = match quarantine_broken(path) {
+            Ok(backup) => Some(backup),
+            // No copy yet: a later save must not overwrite the old file.
+            Err(_) => {
+                mark_needs_backup(path);
+                None
+            }
+        };
         LoadStatus::Recovered {
-            backup: quarantine_broken(path).ok(),
+            backup,
             reason: reason.to_string(),
         }
     }
@@ -250,6 +258,7 @@ fn fallback_preset() -> &'static PromptPreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::needs_backup;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -366,5 +375,61 @@ mod tests {
         assert_eq!(load.status, LoadStatus::Loaded);
         assert_eq!(load.store.active_prompt_id, "bullets");
         assert_eq!(load.store.presets.len(), PromptStore::new().presets.len());
+    }
+
+    // --- Round 2: one backup per damaged file, and a save guard ----------
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn repeated_broken_load_makes_one_backup() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        std::fs::write(&path, "{\"presets\": [{\"id\": \"x\"").unwrap();
+
+        for _ in 0..3 {
+            assert!(PromptStore::load_checked(&path).status.is_recovered());
+        }
+        assert_eq!(
+            dir_entries(&dir.path),
+            vec!["prompts.broken.json".to_string(), "prompts.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_until_the_file_is_backed_up() {
+        let dir = TempDir::new();
+        let path = dir.file("prompts.json");
+        let original = "{\"active_prompt_id\": \"mine\", \"presets\": [{\"id\": \"mine\"";
+        std::fs::write(&path, original).unwrap();
+
+        // A folder where the first backup should go makes the copy fail.
+        let blocked = dir.file("prompts.broken.json");
+        std::fs::create_dir(&blocked).unwrap();
+
+        let load = PromptStore::load_checked(&path);
+        assert!(load.status.is_recovered());
+        assert!(load.warning().unwrap().contains("could not be copied"));
+
+        let err = PromptStore::new().save(&path).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the save overwrote the file that has no backup"
+        );
+        assert!(err.to_string().contains("backed up"), "got: {err}");
+        assert!(needs_backup(&path));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        PromptStore::new().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), original);
+        assert!(!needs_backup(&path));
     }
 }

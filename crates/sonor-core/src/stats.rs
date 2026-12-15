@@ -1,18 +1,22 @@
 //! Dictation statistics, saved safely.
 //!
-//! Saves are atomic and an unreadable file is copied to `stats.json` next to
-//! `<name>.broken.json` before the defaults are used, the same way as settings.
+//! Saves are atomic, the file is compact JSON (it is rewritten after every
+//! dictation), and an unreadable file is copied to `<name>.broken.json` before
+//! the store starts empty, the same way as settings.
 //!
 //! Day math: `tz_offset_minutes` is the value of JavaScript's
 //! `Date.getTimezoneOffset()` (minutes to add to local time to get UTC, so
-//! `-480` for UTC-8 and `330` for UTC+5:30). A local day is
+//! `480` for UTC-8 and `-330` for UTC+5:30). A local day is
 //! `(ts - offset * 60) / 86400`.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{quarantine_broken, write_atomic, LoadStatus};
+use crate::settings::{
+    broken_candidates, mark_needs_backup, quarantine_broken, read_text_with_retry,
+    redact_json_field, write_atomic, LoadStatus,
+};
 
 const TYPING_WPM_BASELINE: f64 = 45.0;
 const DAY_SECS: i64 = 86_400;
@@ -111,6 +115,29 @@ impl StatsLoad {
     }
 }
 
+/// Delete the dictated text from `stats.broken.json` and its numbered copies.
+///
+/// Use this together with [`StatsStore::clear_history`], which clears the live
+/// store, then save the store. Without this, the text would stay in the
+/// damaged-file backups. Returns the number of files that changed.
+pub fn clear_history_files(path: &Path) -> std::io::Result<usize> {
+    let mut changed = 0;
+    for candidate in broken_candidates(path) {
+        let raw = match std::fs::read(&candidate) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let text = String::from_utf8_lossy(&raw);
+        let (clean, hits) = redact_json_field(&text, "text", "");
+        if hits > 0 && clean != text {
+            write_atomic(&candidate, clean.as_bytes())?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 pub fn count_words(text: &str) -> u32 {
     text.split_whitespace().count() as u32
 }
@@ -135,7 +162,7 @@ impl StatsStore {
     }
 
     pub fn load_checked(path: &Path) -> StatsLoad {
-        match std::fs::read_to_string(path) {
+        match read_text_with_retry(path) {
             Ok(raw) => match serde_json::from_str::<StatsStore>(&raw) {
                 Ok(store) => StatsLoad {
                     store,
@@ -152,18 +179,26 @@ impl StatsStore {
     }
 
     fn recover(path: &Path, reason: &str) -> StatsLoad {
+        let backup = match quarantine_broken(path) {
+            Ok(backup) => Some(backup),
+            Err(_) => {
+                mark_needs_backup(path);
+                None
+            }
+        };
         StatsLoad {
             store: StatsStore::default(),
             status: LoadStatus::Recovered {
-                backup: quarantine_broken(path).ok(),
+                backup,
                 reason: reason.to_string(),
             },
         }
     }
 
-    /// Save atomically: a crash leaves the old file or the new one.
+    /// Save atomically: a crash leaves the old file or the new one. The file
+    /// is compact JSON because it is rewritten after every dictation.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self)
+        let json = serde_json::to_string(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_atomic(path, json.as_bytes())
     }
@@ -209,6 +244,10 @@ impl StatsStore {
 
     /// Delete the saved text of every dictation. Counts, totals and streaks
     /// stay. Returns the number of records that had text.
+    ///
+    /// This works on the store in memory only. Call [`clear_history_files`]
+    /// with the same path to also scrub the damaged-file backups, then
+    /// [`StatsStore::save`].
     pub fn clear_history(&mut self) -> usize {
         let mut cleared = 0;
         for s in &mut self.sessions {
@@ -308,13 +347,12 @@ impl StatsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::needs_backup;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// 1970-01-20 00:00:00 UTC: a plain day boundary.
     const DAY0: u64 = 19 * DAY_SECS as u64;
-    /// Monday 1970-01-19 00:00:00 UTC.
-    const PREV_DAY: u64 = 18 * DAY_SECS as u64;
     const TZ_UTC: i32 = 0;
     /// JavaScript `getTimezoneOffset()` for UTC+5:30.
     const TZ_IST: i32 = -330;
@@ -346,6 +384,15 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     fn session(ts: u64, words: u32, duration_ms: u32, text: &str) -> SessionRecord {
@@ -607,11 +654,7 @@ mod tests {
         let s = store(vec![session(DAY0 + 30, 3, 1_500, "round trip")]);
         s.save(&path).unwrap();
 
-        let names: Vec<String> = std::fs::read_dir(&dir.path)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["stats.json".to_string()]);
+        assert_eq!(dir_entries(&dir.path), vec!["stats.json".to_string()]);
 
         let load = StatsStore::load_checked(&path);
         assert_eq!(load.status, LoadStatus::Loaded);
@@ -637,9 +680,101 @@ mod tests {
         assert_eq!(load.store.sessions[0].app, None);
     }
 
+    // --- Round 2: compact file, history in backups, save guard -----------
+
+    #[test]
+    fn stats_file_is_compact_json() {
+        let dir = TempDir::new();
+        let path = dir.file("stats.json");
+        store(vec![session(DAY0 + 30, 3, 1_500, "small")]).save(&path).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains('\n'), "the save is not one line");
+        assert!(!raw.contains("  "), "the save is indented");
+        assert_eq!(StatsStore::load(&path).sessions.len(), 1);
+    }
+
+    #[test]
+    fn repeated_broken_load_makes_one_backup() {
+        let dir = TempDir::new();
+        let path = dir.file("stats.json");
+        std::fs::write(&path, r#"{"sessions": [{"words": 1"#).unwrap();
+
+        for _ in 0..3 {
+            assert!(StatsStore::load_checked(&path).status.is_recovered());
+        }
+        assert_eq!(
+            dir_entries(&dir.path),
+            vec!["stats.broken.json".to_string(), "stats.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_history_removes_text_from_broken_backups() {
+        let dir = TempDir::new();
+        let path = dir.file("stats.json");
+        std::fs::write(&path, r#"{"sessions": [{"text": "my secret words", "words": 3"#).unwrap();
+        assert!(StatsStore::load_checked(&path).status.is_recovered());
+        let first = dir.file("stats.broken.json");
+        assert!(std::fs::read_to_string(&first).unwrap().contains("my secret words"));
+
+        // A second, different damaged file gets the numbered copy.
+        std::fs::write(&path, r#"{"sessions": [{"text": "another note"#).unwrap();
+        assert!(StatsStore::load_checked(&path).status.is_recovered());
+        let second = dir.file("stats.2.broken.json");
+        assert!(std::fs::read_to_string(&second).unwrap().contains("another note"));
+
+        assert_eq!(clear_history_files(&path).unwrap(), 2);
+        let a = std::fs::read_to_string(&first).unwrap();
+        let b = std::fs::read_to_string(&second).unwrap();
+        assert!(!a.contains("secret"), "text stayed in {a}");
+        assert!(!b.contains("another note"), "text stayed in {b}");
+        // The copies are still there, with the other fields.
+        assert!(a.contains("words"));
+        assert!(first.exists() && second.exists());
+        // Nothing left to scrub.
+        assert_eq!(clear_history_files(&path).unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_history_files_is_quiet_without_backups() {
+        let dir = TempDir::new();
+        assert_eq!(clear_history_files(&dir.file("stats.json")).unwrap(), 0);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_until_the_file_is_backed_up() {
+        let dir = TempDir::new();
+        let path = dir.file("stats.json");
+        let original = r#"{"sessions": [{"words": 4, "dura"#;
+        std::fs::write(&path, original).unwrap();
+
+        // A folder where the first backup should go makes the copy fail.
+        let blocked = dir.file("stats.broken.json");
+        std::fs::create_dir(&blocked).unwrap();
+
+        let load = StatsStore::load_checked(&path);
+        assert!(load.status.is_recovered());
+        assert!(load.warning().unwrap().contains("could not be copied"));
+
+        let err = StatsStore::default().save(&path).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the save overwrote the file that has no backup"
+        );
+        assert!(err.to_string().contains("backed up"), "got: {err}");
+        assert!(needs_backup(&path));
+
+        std::fs::remove_dir(&blocked).unwrap();
+        StatsStore::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), original);
+        assert!(!needs_backup(&path));
+    }
+
     /// Task 3: report the file size after 10,000 dictations and the time one
     /// save takes. Ignored by default so the normal test run stays quiet.
-    /// Run with `cargo test -p sonor-core -- --ignored --nocapture`.
+    /// Run with `cargo test -p sonor-core --release -- --ignored --nocapture`.
     #[test]
     #[ignore = "measurement: prints stats.json size and save time for 10,000 dictations"]
     fn measure_10k_dictations() {

@@ -5,6 +5,10 @@
 //!   cannot leave a half-written `settings.json`.
 //! - A file that cannot be read is copied to `<name>.broken.json` before the
 //!   defaults are used, and the caller is told through [`SettingsLoad`].
+//! - The copy never holds an API key: the value is replaced with `[REDACTED]`.
+//! - When the copy cannot be made, the path is marked with
+//!   [`mark_needs_backup`]. A later save then retries the copy and returns an
+//!   error until the old file is safe.
 //! - Every field has a default, so files from older versions still load.
 //! - `openai_api_key` is never written. It stays readable so an old file can
 //!   hand the key to the caller, which moves it into the Windows credential
@@ -73,6 +77,9 @@ impl Default for Settings {
     }
 }
 
+/// Fields that are scrubbed from every damaged-file backup.
+const REDACT_FIELDS: &[(&str, &str)] = &[("openai_api_key", "[REDACTED]")];
+
 /// What happened when a file was loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadStatus {
@@ -138,7 +145,7 @@ impl Settings {
     }
 
     pub fn load_checked(path: &Path) -> SettingsLoad {
-        match std::fs::read_to_string(path) {
+        match read_text_with_retry(path) {
             Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
                 Ok(settings) => {
                     let legacy_api_key = settings
@@ -169,7 +176,7 @@ impl Settings {
         clean.openai_api_key = None;
         let json = serde_json::to_string_pretty(&clean)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(path, json.as_bytes())
+        write_atomic_redacting(path, json.as_bytes(), REDACT_FIELDS)
     }
 
     /// Remove an `openai_api_key` field from an old settings file.
@@ -177,7 +184,7 @@ impl Settings {
     /// Call this only after the key reached the credential store. Returns
     /// `true` when a key was removed. Other fields are kept.
     pub fn remove_legacy_api_key(path: &Path) -> io::Result<bool> {
-        let raw = match std::fs::read_to_string(path) {
+        let raw = match read_text_with_retry(path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
@@ -198,7 +205,13 @@ impl Settings {
 }
 
 fn recover(path: &Path, reason: &str) -> SettingsLoad {
-    let backup = quarantine_broken(path).ok();
+    let backup = match quarantine_broken_redacting(path, REDACT_FIELDS) {
+        Ok(backup) => Some(backup),
+        Err(_) => {
+            mark_needs_backup(path);
+            None
+        }
+    };
     SettingsLoad {
         settings: Settings::default(),
         status: LoadStatus::Recovered {
@@ -209,12 +222,87 @@ fn recover(path: &Path, reason: &str) -> SettingsLoad {
     }
 }
 
+/// Read a file as text. A file that is locked by another program is retried
+/// a few times before the error is returned.
+pub fn read_text_with_retry(path: &Path) -> io::Result<String> {
+    let bytes = read_bytes_with_retry(path)?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8 text"))
+}
+
+fn read_bytes_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    const TRIES: u32 = 4;
+    let mut last: Option<io::Error> = None;
+    for attempt in 0..TRIES {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+            Err(err) => {
+                last = Some(err);
+                if attempt + 1 < TRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("file could not be read")))
+}
+
+/// Paths whose old file still waits for a safe backup. A save must not
+/// overwrite them.
+fn unsafe_paths() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static PATHS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Remember that `path` must be backed up before it may be overwritten.
+pub fn mark_needs_backup(path: &Path) {
+    if let Ok(mut set) = unsafe_paths().lock() {
+        set.insert(path.to_path_buf());
+    }
+}
+
+/// Is `path` still waiting for a safe backup?
+pub fn needs_backup(path: &Path) -> bool {
+    unsafe_paths().lock().map(|set| set.contains(path)).unwrap_or(false)
+}
+
+fn clear_needs_backup(path: &Path) {
+    if let Ok(mut set) = unsafe_paths().lock() {
+        set.remove(path);
+    }
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Write `bytes` to `path` through a temp file and a rename.
 ///
 /// A crash leaves either the old file or the new file, never half of one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_redacting(path, bytes, &[])
+}
+
+/// Like [`write_atomic`], and `redact` names the fields to scrub if the old
+/// file still has to be backed up first.
+pub fn write_atomic_redacting(
+    path: &Path,
+    bytes: &[u8],
+    redact: &[(&str, &str)],
+) -> io::Result<()> {
+    if needs_backup(path) {
+        if path.exists() {
+            quarantine_broken_redacting(path, redact).map_err(|err| {
+                io::Error::other(format!(
+                    "refusing to overwrite {} before the old file is backed up: {}",
+                    path.display(),
+                    err
+                ))
+            })?;
+        }
+        clear_needs_backup(path);
+    }
+
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = path
@@ -252,31 +340,135 @@ pub fn broken_path(path: &Path) -> PathBuf {
     parent.join(format!("{}.broken.json", stem))
 }
 
-/// Copy an unreadable file to `<name>.broken.json`. An earlier backup is kept:
-/// the copy then gets a number, for example `settings.2.broken.json`.
-pub fn quarantine_broken(path: &Path) -> io::Result<PathBuf> {
+/// The numbered backups of `path`, in order: `x.broken.json`,
+/// `x.2.broken.json`, `x.3.broken.json`, ...
+pub fn broken_candidates(path: &Path) -> Vec<PathBuf> {
     let first = broken_path(path);
-    let mut target = first.clone();
     let parent = first.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "data".to_string());
+    let mut out = Vec::with_capacity(8);
+    out.push(first);
+    for n in 2..=1000 {
+        out.push(parent.join(format!("{}.{}.broken.json", stem, n)));
+    }
+    out
+}
 
-    let mut n = 2;
-    while target.exists() {
-        target = parent.join(format!("{}.{}.broken.json", stem, n));
-        n += 1;
-        if n > 1000 {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "too many broken backups",
-            ));
+/// Copy an unreadable file to `<name>.broken.json`.
+///
+/// An identical backup is reused, so loading the same damaged file again does
+/// not make another copy. A different backup is kept and the new copy gets a
+/// number, for example `settings.2.broken.json`.
+pub fn quarantine_broken(path: &Path) -> io::Result<PathBuf> {
+    quarantine_broken_redacting(path, &[])
+}
+
+/// Like [`quarantine_broken`], and replace the string value of every `redact`
+/// field with its replacement, so no secret reaches the copy. Works on JSON
+/// that stops in the middle of a value.
+pub fn quarantine_broken_redacting(
+    path: &Path,
+    redact: &[(&str, &str)],
+) -> io::Result<PathBuf> {
+    let raw = read_bytes_with_retry(path)?;
+    let clean: Vec<u8> = if redact.is_empty() {
+        raw
+    } else {
+        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        for (field, replacement) in redact {
+            let (next, _) = redact_json_field(&text, field, replacement);
+            text = next;
+        }
+        text.into_bytes()
+    };
+
+    let mut target = None;
+    for candidate in broken_candidates(path) {
+        match std::fs::read(&candidate) {
+            Ok(existing) if existing == clean => return Ok(candidate),
+            // A different backup is kept as it is.
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                target = Some(candidate);
+                break;
+            }
+            // Something else sits there, for example a folder.
+            Err(err) => return Err(err),
         }
     }
 
-    std::fs::copy(path, &target)?;
+    let target = target.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "too many broken backups"))?;
+    write_atomic(&target, &clean)?;
     Ok(target)
+}
+
+/// Replace the string value of every `field` in a JSON text.
+///
+/// The text may be damaged, and may stop in the middle of a value: then the
+/// rest is dropped and a closing quote is added. The field name and the other
+/// fields stay. Returns the new text and the number of values replaced.
+pub fn redact_json_field(src: &str, field: &str, replacement: &str) -> (String, usize) {
+    let needle = format!("\"{}\"", field);
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0;
+    let mut count = 0;
+
+    while let Some(rel) = src[pos..].find(&needle) {
+        let name_end = pos + rel + needle.len();
+        // A field name is followed by `:` and then a string.
+        let mut i = name_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let has_colon = i < bytes.len() && bytes[i] == b':';
+        if has_colon {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if !has_colon || i >= bytes.len() || bytes[i] != b'"' {
+            // Just text, not a field with a string value.
+            out.push_str(&src[pos..name_end]);
+            pos = name_end;
+            continue;
+        }
+
+        // Keep the text up to and including the opening quote.
+        let value_start = i + 1;
+        out.push_str(&src[pos..value_start]);
+        out.push_str(replacement);
+
+        let mut escaped = false;
+        let mut close = None;
+        for (k, ch) in src[value_start..].char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    close = Some(value_start + k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.push('"');
+        count += 1;
+        match close {
+            Some(at) => pos = at + 1,
+            None => pos = src.len(),
+        }
+    }
+
+    out.push_str(&src[pos..]);
+    (out, count)
 }
 
 #[cfg(test)]
@@ -515,5 +707,145 @@ mod tests {
         let path = dir.path.join("nested").join("settings.json");
         Settings::default().save(&path).unwrap();
         assert!(path.exists());
+    }
+
+    // --- Round 2: the backup must not hold a key -------------------------
+
+    #[test]
+    fn backup_of_damaged_file_has_no_api_key() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        let cut = format!(
+            r#"{{"cleanup_mode": "raw", "openai_api_key": "{}", "openai_model": "gpt-4o""#,
+            FAKE_KEY
+        );
+        std::fs::write(&path, &cut).unwrap();
+
+        let load = Settings::load_checked(&path);
+        assert!(load.status.is_recovered());
+
+        let backup = std::fs::read_to_string(dir.file("settings.broken.json")).unwrap();
+        assert!(!backup.contains("sk-test"), "the backup holds the key: {backup}");
+        assert!(!backup.contains(FAKE_KEY));
+        assert!(backup.contains("openai_api_key"));
+        assert!(backup.contains("[REDACTED]"));
+        // The other fields stay, so the user can copy them back.
+        assert!(backup.contains("cleanup_mode"));
+        assert!(backup.contains("raw"));
+        // The old file itself is not changed, and no key is in the warning.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+        assert!(!load.warning().unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn backup_with_key_cut_off_is_redacted() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        std::fs::write(&path, format!(r#"{{"openai_api_key": "{}"#, FAKE_KEY)).unwrap();
+
+        assert!(Settings::load_checked(&path).status.is_recovered());
+
+        let backup = std::fs::read_to_string(dir.file("settings.broken.json")).unwrap();
+        assert!(!backup.contains("sk-test"), "cut-off key leaked: {backup}");
+        assert!(backup.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn backup_with_escaped_quote_in_the_key_is_redacted() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"openai_api_key": "sk-a\"b\", "openai_model": "gpt-4o""#,
+        )
+        .unwrap();
+
+        assert!(Settings::load_checked(&path).status.is_recovered());
+        let backup = std::fs::read_to_string(dir.file("settings.broken.json")).unwrap();
+        assert!(!backup.contains("sk-a"), "escaped key leaked: {backup}");
+        assert!(backup.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn repeated_load_of_the_same_damaged_file_makes_one_backup() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        std::fs::write(&path, "{ broken").unwrap();
+
+        for _ in 0..3 {
+            assert!(Settings::load_checked(&path).status.is_recovered());
+        }
+
+        assert_eq!(
+            dir_entries(&dir.path),
+            vec![
+                "settings.broken.json".to_string(),
+                "settings.json".to_string()
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.file("settings.broken.json")).unwrap(),
+            "{ broken"
+        );
+    }
+
+    // --- Round 2: a save must not overwrite an unsafe file ---------------
+
+    #[test]
+    fn save_refuses_to_overwrite_until_the_file_is_backed_up() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        let original = r#"{"cleanup_mode": "raw", "openai_model": "gpt-4o""#;
+        std::fs::write(&path, original).unwrap();
+
+        // A folder where the first backup should go makes the copy fail.
+        let blocked = dir.file("settings.broken.json");
+        std::fs::create_dir(&blocked).unwrap();
+
+        let load = Settings::load_checked(&path);
+        match &load.status {
+            LoadStatus::Recovered { backup, .. } => assert_eq!(backup, &None),
+            other => panic!("unexpected status: {other:?}"),
+        }
+        assert!(load.warning().unwrap().contains("could not be copied"));
+
+        let err = Settings::default().save(&path).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "the save overwrote the file that has no backup"
+        );
+        assert!(err.to_string().contains("backed up"), "got: {err}");
+
+        // Free the spot: the next save backs the old file up, then saves.
+        std::fs::remove_dir(&blocked).unwrap();
+        Settings::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&blocked).unwrap(), original);
+        assert_eq!(Settings::load_checked(&path).status, LoadStatus::Loaded);
+        assert!(!needs_backup(&path));
+    }
+
+    #[test]
+    fn a_folder_where_the_file_should_be_is_reported() {
+        let dir = TempDir::new();
+        let path = dir.file("settings.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let load = Settings::load_checked(&path);
+        assert!(load.status.is_recovered());
+        assert!(load.warning().unwrap().contains("could not be copied"));
+    }
+
+    #[test]
+    fn redact_json_field_keeps_other_fields() {
+        let src = r#"{"a": "one", "openai_api_key": "sk-1", "b": "two"}"#;
+        let (out, hits) = redact_json_field(src, "openai_api_key", "[REDACTED]");
+        assert_eq!(hits, 1);
+        assert_eq!(out, r#"{"a": "one", "openai_api_key": "[REDACTED]", "b": "two"}"#);
+
+        // A name that is only text, not a field, stays.
+        let (same, hits) = redact_json_field(r#"{"b": "text: \"openai_api_key\""}"#, "openai_api_key", "x");
+        assert_eq!(hits, 0);
+        assert_eq!(same, r#"{"b": "text: \"openai_api_key\""}"#);
     }
 }

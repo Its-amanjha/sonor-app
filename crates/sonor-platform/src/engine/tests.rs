@@ -1,157 +1,377 @@
-use std::{sync::mpsc, thread, time::Duration};
-
-use anyhow::anyhow;
+use std::{sync::Arc, thread::JoinHandle};
 
 use super::*;
 
+const TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
-struct FakeBackend {
+struct FakeCapture {
     opening: Option<(Sender<()>, Receiver<()>)>,
-    mic_fails_once: bool,
-    model_fails_once: bool,
-    paste_fails: bool,
+    key_down: Option<Arc<AtomicBool>>,
+    disconnected: Option<Arc<AtomicBool>>,
+    fails_once: bool,
+    recordings: usize,
 }
 
-impl Backend for FakeBackend {
-    type Capture = Receiver<()>;
+impl CaptureBackend for FakeCapture {
+    type Capture = usize;
+    type Audio = usize;
     type Target = ();
 
     fn target(&self) {}
 
-    fn start(&mut self, _: Sender<EngineEvent>) -> Result<Self::Capture> {
+    fn keyboard_held(&self) -> bool {
+        self.key_down
+            .as_ref()
+            .is_none_or(|key| key.load(Ordering::Acquire))
+    }
+
+    fn start(&mut self, _: Sender<EngineEvent>) -> Result<usize> {
         if let Some((opening, release)) = self.opening.take() {
             opening.send(())?;
-            release.recv_timeout(Duration::from_secs(5))?;
+            release.recv_timeout(TIMEOUT)?;
         }
-        if std::mem::take(&mut self.mic_fails_once) {
+        if std::mem::take(&mut self.fails_once) {
             return Err(anyhow!("microphone failed"));
         }
-        Ok(mpsc::channel().1)
+        self.recordings += 1;
+        Ok(self.recordings)
     }
 
-    fn stop(&mut self, _: Self::Capture) -> Result<AudioClip> {
-        Ok(AudioClip { pcm16k: vec![0.2], duration_secs: 0.5, peak_rms: 0.2 })
+    fn capture_finished(&self, _: &usize) -> bool {
+        self.disconnected
+            .as_ref()
+            .is_some_and(|device| device.load(Ordering::Acquire))
     }
 
-    fn transcribe(&mut self, _: &AudioClip) -> Result<String> {
+    fn stop(&mut self, capture: usize) -> Result<usize> {
+        if self.capture_finished(&capture) {
+            return Err(anyhow!("microphone disconnected"));
+        }
+        Ok(capture)
+    }
+}
+
+#[derive(Default)]
+struct FakeProcessor {
+    first_transcription: Option<(Sender<()>, Receiver<()>)>,
+    warmup_fails: bool,
+    model_fails_once: bool,
+    paste_fails: bool,
+}
+
+impl Processor for FakeProcessor {
+    type Audio = usize;
+    type Target = ();
+
+    fn warm_up(&mut self) -> Result<()> {
+        if self.warmup_fails {
+            return Err(anyhow!("model missing at startup"));
+        }
+        Ok(())
+    }
+
+    fn transcribe(&mut self, capture: usize) -> Result<(String, f32)> {
+        if let Some((started, release)) = self.first_transcription.take() {
+            started.send(())?;
+            release.recv_timeout(TIMEOUT)?;
+        }
         if std::mem::take(&mut self.model_fails_once) {
             return Err(anyhow!("model failed"));
         }
-        Ok("Dictated text".into())
+        Ok((format!("Dictation {capture}"), 0.5))
     }
 
-    fn deliver(&mut self, _: (), _: &str) -> Result<Option<String>> {
+    fn app(&self, _: &()) -> Option<String> {
+        Some("editor.exe".into())
+    }
+
+    fn paste(&self, _: (), _: &str) -> Result<()> {
         if self.paste_fails {
-            return Err(anyhow!("dictation target changed"));
+            return Err(anyhow!("could not open clipboard"));
         }
-        Ok(Some("editor.exe".into()))
+        Ok(())
     }
 }
 
-fn event(events: &Receiver<EngineEvent>) -> EngineEvent {
-    events.recv_timeout(Duration::from_secs(5)).unwrap()
+struct TestEngine {
+    commands: Sender<Command>,
+    events: Receiver<EngineEvent>,
+    worker: JoinHandle<()>,
 }
 
-fn bar(events: &Receiver<EngineEvent>, expected: BarState) {
-    assert!(matches!(event(events), EngineEvent::BarState(state) if state == expected));
-}
+impl TestEngine {
+    fn spawn(backend: FakeCapture, processor: FakeProcessor, max: Duration) -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (events, event_rx) = mpsc::channel();
+        let worker_commands = commands.clone();
+        let worker = thread::spawn(move || {
+            run(
+                backend,
+                processor,
+                (worker_commands, command_rx),
+                events,
+                &AtomicBool::new(false),
+                max,
+            )
+        });
+        Self {
+            commands,
+            events: event_rx,
+            worker,
+        }
+    }
 
-fn failed(events: &Receiver<EngineEvent>, expected: &str) {
-    assert!(matches!(event(events), EngineEvent::Failed { message } if message == expected));
-    bar(events, BarState::Error);
-}
+    fn hold(&self, source: Source, down: bool) {
+        self.commands.send(Command::Hold(source, down)).unwrap();
+    }
 
-fn completed(events: &Receiver<EngineEvent>) {
-    bar(events, BarState::Done);
-    assert!(matches!(
-        event(events),
-        EngineEvent::Completed { text, duration_secs, app }
-            if text == "Dictated text" && duration_secs == 0.5 && app.as_deref() == Some("editor.exe")
-    ));
-    bar(events, BarState::Idle);
+    fn event(&self) -> EngineEvent {
+        self.events.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    fn bar(&self, expected: BarState) {
+        let event = self.event();
+        assert!(
+            matches!(event, EngineEvent::BarState(state) if state == expected),
+            "{event:?}"
+        );
+    }
+
+    fn failed(&self, expected: &str) {
+        let event = self.event();
+        assert!(
+            matches!(&event, EngineEvent::Failed { message } if message == expected),
+            "{event:?}"
+        );
+        self.bar(BarState::Error);
+    }
+
+    fn completed(&self, number: usize) {
+        let event = self.event();
+        assert!(
+            matches!(
+                &event, EngineEvent::Completed { text, duration_secs, app }
+                    if *text == format!("Dictation {number}") && *duration_secs == 0.5
+                        && app.as_deref() == Some("editor.exe")
+            ),
+            "{event:?}"
+        );
+    }
+
+    fn shutdown(self) {
+        self.commands.send(Command::Shutdown).unwrap();
+        self.worker.join().unwrap();
+    }
 }
 
 #[test]
 fn release_queued_during_microphone_open_finishes_the_session() {
     let (opening, opening_rx) = mpsc::channel();
     let (unblock, release) = mpsc::channel();
-    let (commands, command_rx) = mpsc::channel();
-    let (events, event_rx) = mpsc::channel();
-    let worker = thread::spawn(move || run(
-        FakeBackend { opening: Some((opening, release)), ..Default::default() },
-        command_rx,
-        events,
-        &AtomicBool::new(false),
-    ));
-
-    commands.send(Command::Hold(Source::Keyboard, true)).unwrap();
-    opening_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    commands.send(Command::Hold(Source::Keyboard, false)).unwrap();
-    unblock.send(()).unwrap();
-
-    bar(&event_rx, BarState::Recording);
-    bar(&event_rx, BarState::Transcribing);
-    completed(&event_rx);
-    commands.send(Command::Shutdown).unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn microphone_and_model_errors_end_sessions_and_the_next_attempt_can_succeed() {
-    let (commands, command_rx) = mpsc::channel();
-    let (events, event_rx) = mpsc::channel();
-    for _ in 0..3 {
-        commands.send(Command::Hold(Source::Ui, true)).unwrap();
-        commands.send(Command::Hold(Source::Ui, false)).unwrap();
-    }
-    commands.send(Command::Shutdown).unwrap();
-
-    run(
-        FakeBackend { mic_fails_once: true, model_fails_once: true, ..Default::default() },
-        command_rx,
-        events,
-        &AtomicBool::new(false),
+    let engine = TestEngine::spawn(
+        FakeCapture {
+            opening: Some((opening, release)),
+            ..Default::default()
+        },
+        FakeProcessor::default(),
+        MAX_RECORDING,
     );
 
-    bar(&event_rx, BarState::Recording);
-    failed(&event_rx, "microphone failed");
-    bar(&event_rx, BarState::Recording);
-    bar(&event_rx, BarState::Transcribing);
-    failed(&event_rx, "model failed");
-    bar(&event_rx, BarState::Recording);
-    bar(&event_rx, BarState::Transcribing);
-    completed(&event_rx);
+    engine.hold(Source::Keyboard, true);
+    opening_rx.recv_timeout(TIMEOUT).unwrap();
+    engine.hold(Source::Keyboard, false);
+    unblock.send(()).unwrap();
+
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    engine.shutdown();
 }
 
 #[test]
-fn combined_holds_end_once_and_report_paste_errors() {
-    let (commands, command_rx) = mpsc::channel();
-    let (events, event_rx) = mpsc::channel();
-    for (source, down) in [
-        (Source::Keyboard, true), (Source::Ui, true),
-        (Source::Keyboard, false), (Source::Ui, false),
-    ] {
-        commands.send(Command::Hold(source, down)).unwrap();
-    }
-    commands.send(Command::Shutdown).unwrap();
+fn microphone_and_model_errors_allow_a_later_attempt() {
+    let engine = TestEngine::spawn(
+        FakeCapture {
+            fails_once: true,
+            ..Default::default()
+        },
+        FakeProcessor {
+            model_fails_once: true,
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
 
-    run(FakeBackend { paste_fails: true, ..Default::default() },
-        command_rx, events, &AtomicBool::new(false));
-    bar(&event_rx, BarState::Recording);
-    bar(&event_rx, BarState::Transcribing);
-    failed(&event_rx, "dictation target changed");
-    assert!(event_rx.try_recv().is_err());
+    engine.hold(Source::Ui, true);
+    engine.bar(BarState::Recording);
+    engine.failed("microphone failed");
+    engine.hold(Source::Ui, false);
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.failed("model failed");
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(2);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    engine.shutdown();
+}
+
+#[test]
+fn combined_holds_end_once_and_preserve_text_after_clipboard_failure() {
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor {
+            paste_fails: true,
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
+    for (source, down) in [
+        (Source::Keyboard, true),
+        (Source::Ui, true),
+        (Source::Keyboard, false),
+        (Source::Ui, false),
+    ] {
+        engine.hold(source, down);
+    }
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.failed("could not open clipboard");
+    assert!(engine.events.try_recv().is_err());
+    engine.shutdown();
 }
 
 #[test]
 fn shutdown_during_recording_returns_to_idle_without_transcribing() {
-    let (commands, command_rx) = mpsc::channel();
-    let (events, event_rx) = mpsc::channel();
-    commands.send(Command::Hold(Source::Ui, true)).unwrap();
-    commands.send(Command::Shutdown).unwrap();
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor::default(),
+        MAX_RECORDING,
+    );
+    engine.hold(Source::Ui, true);
+    engine.bar(BarState::Recording);
+    engine.commands.send(Command::Shutdown).unwrap();
+    engine.bar(BarState::Idle);
+    engine.worker.join().unwrap();
+    assert!(engine.events.try_recv().is_err());
+}
 
-    run(FakeBackend::default(), command_rx, events, &AtomicBool::new(false));
-    bar(&event_rx, BarState::Recording);
-    bar(&event_rx, BarState::Idle);
-    assert!(event_rx.try_recv().is_err());
+#[test]
+fn watchdog_recovers_a_missing_keyboard_release() {
+    let key_down = Arc::new(AtomicBool::new(true));
+    let engine = TestEngine::spawn(
+        FakeCapture {
+            key_down: Some(Arc::clone(&key_down)),
+            ..Default::default()
+        },
+        FakeProcessor::default(),
+        MAX_RECORDING,
+    );
+
+    engine.hold(Source::Keyboard, true);
+    engine.bar(BarState::Recording);
+    key_down.store(false, Ordering::Release);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    key_down.store(true, Ordering::Release);
+    engine.hold(Source::Keyboard, true);
+    engine.bar(BarState::Recording);
+    engine.shutdown();
+}
+
+#[test]
+fn watchdog_stops_at_maximum_duration_even_with_keys_down() {
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor::default(),
+        POLL_INTERVAL,
+    );
+    engine.hold(Source::Keyboard, true);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    assert!(engine.events.try_recv().is_err());
+    engine.shutdown();
+}
+
+#[test]
+fn disconnected_microphone_reports_failure_while_still_held() {
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let engine = TestEngine::spawn(
+        FakeCapture {
+            disconnected: Some(Arc::clone(&disconnected)),
+            ..Default::default()
+        },
+        FakeProcessor::default(),
+        MAX_RECORDING,
+    );
+    engine.hold(Source::Ui, true);
+    engine.bar(BarState::Recording);
+    disconnected.store(true, Ordering::Release);
+    engine.failed("microphone disconnected");
+    engine.shutdown();
+}
+
+#[test]
+fn starts_second_capture_while_first_transcribes_and_emits_results_in_order() {
+    let (started, started_rx) = mpsc::channel();
+    let (unblock, release) = mpsc::channel();
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor {
+            first_transcription: Some((started, release)),
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    started_rx.recv_timeout(TIMEOUT).unwrap();
+
+    engine.hold(Source::Ui, true);
+    engine.bar(BarState::Recording);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Transcribing);
+    unblock.send(()).unwrap();
+
+    let mut results = Vec::new();
+    while results.len() < 2 {
+        if let EngineEvent::Completed { text, .. } = engine.event() {
+            results.push(text);
+        }
+    }
+    assert_eq!(results, ["Dictation 1", "Dictation 2"]);
+    engine.shutdown();
+}
+
+#[test]
+fn background_model_startup_failure_is_reported_before_any_recording() {
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor {
+            warmup_fails: true,
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
+    engine.failed("model missing at startup");
+    engine.shutdown();
 }

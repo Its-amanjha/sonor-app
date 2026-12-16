@@ -1,17 +1,23 @@
 //! Owns the engine and hook lifetimes. Use controls from the UI and drain events.
 
 use std::{
+    num::NonZeroUsize,
     path::PathBuf,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
 };
 
 use anyhow::{anyhow, Context, Result};
-use sonor_core::{AudioClip, EngineEvent};
+use sonor_asr::WhisperEngine;
+use sonor_core::{AsrEngine, AudioClip, EngineEvent};
 
 use crate::{
-    engine::{self, Backend, Command, Source},
-    hook::KeyboardHook,
+    engine::{self, CaptureBackend, Command, Processor, Source, MAX_RECORDING},
+    hook::{self, KeyboardHook},
     paste::Foreground,
 };
 
@@ -28,7 +34,8 @@ impl EngineControls {
     }
 
     fn set_recording(&self, down: bool) -> Result<()> {
-        self.0.send(Command::Hold(Source::Ui, down))
+        self.0
+            .send(Command::Hold(Source::Ui, down))
             .map_err(|_| anyhow!("dictation engine has stopped"))
     }
 }
@@ -42,23 +49,45 @@ pub struct DictationEngine {
 
 impl DictationEngine {
     /// Starts Windows push-to-talk. The app supplies its text processing function.
-    /// The model is loaded on the engine thread on first use.
+    /// The transcription worker loads the model at startup.
     pub fn spawn(
         model_path: PathBuf,
-        mut clean: impl FnMut(&str, f32) -> String + Send + 'static,
+        clean: impl FnMut(&str, f32) -> String + Send + 'static,
+    ) -> Result<(Self, Receiver<EngineEvent>)> {
+        Self::spawn_with_threads(model_path, WhisperEngine::default_thread_count(), clean)
+    }
+
+    pub fn spawn_with_threads(
+        model_path: PathBuf,
+        threads: NonZeroUsize,
+        clean: impl FnMut(&str, f32) -> String + Send + 'static,
     ) -> Result<(Self, Receiver<EngineEvent>)> {
         let (commands, command_rx) = mpsc::channel();
+        let worker_commands = commands.clone();
+        let reset_hook = Arc::new(AtomicBool::new(false));
+        let worker_reset = Arc::clone(&reset_hook);
         let (events, event_rx) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stopping);
-        let worker = thread::Builder::new().name("sonor-engine".into()).spawn(move || {
-            engine::run(
-                WindowsBackend { model_path, model: None, clean: &mut clean },
-                command_rx,
-                events,
-                &worker_stop,
-            );
-        })?;
+        let worker = thread::Builder::new()
+            .name("sonor-engine".into())
+            .spawn(move || {
+                engine::run(
+                    WindowsCapture {
+                        reset_hook: worker_reset,
+                    },
+                    WindowsProcessor {
+                        model_path,
+                        threads,
+                        model: None,
+                        clean,
+                    },
+                    (worker_commands, command_rx),
+                    events,
+                    &worker_stop,
+                    MAX_RECORDING,
+                );
+            })?;
 
         let mut engine = Self {
             controls: EngineControls(commands),
@@ -66,7 +95,10 @@ impl DictationEngine {
             worker: Some(worker),
             hook: None,
         };
-        engine.hook = Some(KeyboardHook::install(engine.controls.0.clone())?);
+        engine.hook = Some(KeyboardHook::install(
+            engine.controls.0.clone(),
+            reset_hook,
+        )?);
         Ok((engine, event_rx))
     }
 
@@ -96,18 +128,25 @@ impl Drop for DictationEngine {
     }
 }
 
-struct WindowsBackend<F> {
-    model_path: PathBuf,
-    model: Option<sonor_asr::WhisperEngine>,
-    clean: F,
+struct WindowsCapture {
+    reset_hook: Arc<AtomicBool>,
 }
 
-impl<F: FnMut(&str, f32) -> String> Backend for WindowsBackend<F> {
+impl CaptureBackend for WindowsCapture {
     type Capture = sonor_audio::CaptureHandle;
+    type Audio = sonor_audio::CaptureResult;
     type Target = Foreground;
 
     fn target(&self) -> Foreground {
         Foreground::current()
+    }
+
+    fn keyboard_held(&self) -> bool {
+        let held = hook::physical_hold();
+        if !held {
+            self.reset_hook.store(true, Ordering::Release);
+        }
+        held
     }
 
     fn start(&mut self, events: Sender<EngineEvent>) -> Result<Self::Capture> {
@@ -115,33 +154,59 @@ impl<F: FnMut(&str, f32) -> String> Backend for WindowsBackend<F> {
             if let Some(&level) = bars.last() {
                 let _ = events.send(EngineEvent::Level(level));
             }
-        }).context("could not start microphone")
+        })
+        .context("could not start microphone")
     }
 
-    fn stop(&mut self, capture: Self::Capture) -> Result<AudioClip> {
-        let audio = capture.stop().context("microphone did not return audio")?;
-        let pcm16k = sonor_audio::resample_to_16k(&audio.samples, audio.sample_rate);
-        // Measure raw audio here until sonor-audio supplies the clip's RMS.
-        let window = (audio.sample_rate as usize / 50).max(1);
-        let peak_rms = audio.samples.chunks(window)
-            .map(|samples| (samples.iter().map(|sample| sample * sample).sum::<f32>()
-                / samples.len() as f32).sqrt())
-            .fold(0.0, f32::max)
-            .clamp(0.0, 1.0);
-        Ok(AudioClip { pcm16k, duration_secs: audio.duration_secs(), peak_rms })
+    fn capture_finished(&self, capture: &Self::Capture) -> bool {
+        capture.is_finished()
     }
 
-    fn transcribe(&mut self, clip: &AudioClip) -> Result<String> {
+    fn stop(&mut self, capture: Self::Capture) -> Result<Self::Audio> {
+        capture.finish()
+    }
+}
+
+struct WindowsProcessor<F> {
+    model_path: PathBuf,
+    threads: NonZeroUsize,
+    model: Option<Box<dyn AsrEngine>>,
+    clean: F,
+}
+
+impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
+    type Audio = sonor_audio::CaptureResult;
+    type Target = Foreground;
+
+    fn warm_up(&mut self) -> Result<()> {
         if self.model.is_none() {
-            self.model = Some(sonor_asr::WhisperEngine::load(&self.model_path)
-                .context("could not load speech model")?);
+            let engine = WhisperEngine::load_with_threads(&self.model_path, self.threads)
+                .context("could not load speech model")?;
+            self.model = Some(Box::new(engine));
         }
-        let model = self.model.as_ref().context("speech model unavailable")?;
-        let transcript = model.transcribe(&clip.pcm16k).context("transcription failed")?;
-        Ok((self.clean)(&transcript.text, clip.peak_rms))
+        Ok(())
     }
 
-    fn deliver(&mut self, target: Foreground, text: &str) -> Result<Option<String>> {
+    fn transcribe(&mut self, audio: Self::Audio) -> Result<(String, f32)> {
+        if audio.samples.is_empty() {
+            return Ok((String::new(), 0.0));
+        }
+        self.warm_up()?;
+        let clip = AudioClip {
+            pcm16k: sonor_audio::resample_to_16k(&audio.samples, audio.sample_rate),
+            duration_secs: audio.duration_secs(),
+            peak_rms: audio.peak_rms(),
+        };
+        let model = self.model.as_ref().context("speech model unavailable")?;
+        let transcript = model.transcribe(&clip).context("transcription failed")?;
+        Ok(((self.clean)(&transcript, clip.peak_rms), clip.duration_secs))
+    }
+
+    fn app(&self, target: &Self::Target) -> Option<String> {
+        target.app()
+    }
+
+    fn paste(&self, target: Self::Target, text: &str) -> Result<()> {
         target.paste(text)
     }
 }

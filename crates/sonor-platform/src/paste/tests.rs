@@ -8,22 +8,25 @@ fn restore_requires_unchanged_clipboard_sequence() {
     restore_if_current(100, 101, || {
         restored.set(true);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(!restored.get());
 
     restore_if_current(100, 100, || {
         restored.set(true);
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(restored.get());
 }
 
 #[test]
 fn send_or_focus_failure_leaves_dictation_on_clipboard() {
     for message in ["SendInput failed", "focus changed"] {
-        let result = send_and_restore(|| Err(anyhow!("{message}")), || {
-            panic!("failed paste must leave text on the clipboard")
-        });
+        let result = send_and_restore(
+            || Err(anyhow!("{message}")),
+            || panic!("failed paste must leave text on the clipboard"),
+        );
         assert_eq!(result.unwrap_err().to_string(), message);
     }
 }
@@ -31,9 +34,30 @@ fn send_or_focus_failure_leaves_dictation_on_clipboard() {
 #[test]
 fn releases_only_held_modifiers_and_reuses_held_control() {
     let inputs = paste_keys(|key| key == VK_RMENU || key == VK_RCONTROL);
-    let keys: Vec<_> = inputs.iter().map(|input| {
-        let event = unsafe { input.Anonymous.ki };
-        (event.wVk, event.dwFlags.contains(KEYEVENTF_KEYUP))
-    }).collect();
+    let keys: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            let event = unsafe { input.Anonymous.ki };
+            (event.wVk, event.dwFlags.contains(KEYEVENTF_KEYUP))
+        })
+        .collect();
     assert_eq!(keys, [(VK_RMENU, true), (VK_V, false), (VK_V, true)]);
+}
+
+#[test]
+fn self_target_skips_clipboard_entirely() {
+    let target = Foreground {
+        window: 0,
+        focus: 0,
+        thread: 0,
+        pid: unsafe { GetCurrentProcessId() },
+    };
+    target
+        .paste("Sonor receives this through Completed")
+        .unwrap();
+}
+
+#[test]
+fn private_clipboard_marker_can_be_registered() {
+    assert!(clipboard_privacy_format().unwrap() >= 0xC000);
 }

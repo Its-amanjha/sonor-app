@@ -8,12 +8,15 @@ use windows::{
         System::{
             DataExchange::{
                 CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-                IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
             Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
             ProcessStatus::GetModuleBaseNameW,
-            Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ},
+            Threading::{
+                GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+            },
         },
         UI::{
             Input::KeyboardAndMouse::{
@@ -23,7 +26,8 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GetForegroundWindow, GetGUIThreadInfo,
-                GetWindowThreadProcessId, GUITHREADINFO, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+                GetWindowThreadProcessId, GUITHREADINFO, HWND_MESSAGE, WINDOW_EX_STYLE,
+                WINDOW_STYLE,
             },
         },
     },
@@ -33,8 +37,8 @@ const TEXT_FORMAT: u32 = CF_UNICODETEXT.0 as u32;
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Foreground {
-    window: HWND,
-    focus: HWND,
+    window: usize,
+    focus: usize,
     thread: u32,
     pid: u32,
 }
@@ -58,19 +62,42 @@ impl Foreground {
             } else {
                 HWND::default()
             };
-            Self { window, focus, thread, pid }
+            Self {
+                window: window.0 as usize,
+                focus: focus.0 as usize,
+                thread,
+                pid,
+            }
         }
     }
 
-    pub(crate) fn paste(self, text: &str) -> Result<Option<String>> {
+    pub(crate) fn app(&self) -> Option<String> {
+        foreground_app(self.pid)
+    }
+
+    pub(crate) fn paste(self, text: &str) -> Result<()> {
+        if self.pid == unsafe { GetCurrentProcessId() } {
+            return Ok(());
+        }
+        // Publish this before Unicode text so no unmarked dictation is exposed.
+        let private_format = clipboard_privacy_format()?;
+        let privacy_marker = ClipboardData::copy(private_format, &[0])?;
         let owner = ClipboardWindow::new()?;
-        let text = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let text = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
         let replacement = ClipboardData::copy(TEXT_FORMAT, &text)?;
         let (saved, sequence) = {
             let clipboard = OpenClipboardGuard::new(&owner)?;
-            let saved = clipboard.snapshot()?;
+            let saved = clipboard.snapshot(private_format)?;
             clipboard.empty()?;
-            if let Err(error) = replacement.publish() {
+            if let Err(error) = privacy_marker
+                .publish()
+                .and_then(|()| replacement.publish())
+            {
+                clipboard.empty()?;
                 saved.publish()?;
                 return Err(error).context("could not copy dictation to clipboard");
             }
@@ -96,8 +123,18 @@ impl Foreground {
                     saved.publish()
                 })
             },
-        ).map(|()| foreground_app(self.pid))
+        )
     }
+}
+
+fn clipboard_privacy_format() -> Result<u32> {
+    let format =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    if format == 0 {
+        return Err(windows::core::Error::from_win32())
+            .context("could not mark dictation clipboard data as private");
+    }
+    Ok(format)
 }
 
 fn foreground_app(pid: u32) -> Option<String> {
@@ -116,10 +153,22 @@ impl ClipboardWindow {
     fn new() -> Result<Self> {
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0),
-                0, 0, 0, 0, HWND_MESSAGE, None, None, None,
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
             )
-        }.map(Self).context("could not create clipboard owner")
+        }
+        .map(Self)
+        .context("could not create clipboard owner")
     }
 }
 
@@ -129,14 +178,18 @@ impl Drop for ClipboardWindow {
     }
 }
 
-struct OpenClipboardGuard<'a>(&'a ClipboardWindow);
+struct OpenClipboardGuard<'a> {
+    _owner: &'a ClipboardWindow,
+}
 
 impl<'a> OpenClipboardGuard<'a> {
     fn new(owner: &'a ClipboardWindow) -> Result<Self> {
         for attempt in 0..10 {
             match unsafe { OpenClipboard(owner.0) } {
-                Ok(()) => return Ok(Self(owner)),
-                Err(error) if attempt == 9 => return Err(error).context("could not open clipboard"),
+                Ok(()) => return Ok(Self { _owner: owner }),
+                Err(error) if attempt == 9 => {
+                    return Err(error).context("could not open clipboard")
+                }
                 Err(_) => thread::sleep(Duration::from_millis(10)),
             }
         }
@@ -147,11 +200,17 @@ impl<'a> OpenClipboardGuard<'a> {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    fn snapshot(&self) -> Result<ClipboardSnapshot> {
+    fn snapshot(&self, private_format: u32) -> Result<ClipboardSnapshot> {
         let mut data = Vec::new();
         // These formats use movable global memory. Other clipboard formats can
         // contain GDI handles or owner-defined data and require different handling.
-        for format in [TEXT_FORMAT, CF_DIBV5.0 as u32, CF_DIB.0 as u32, CF_HDROP.0 as u32] {
+        for format in [
+            private_format,
+            TEXT_FORMAT,
+            CF_DIBV5.0 as u32,
+            CF_DIB.0 as u32,
+            CF_HDROP.0 as u32,
+        ] {
             unsafe {
                 if IsClipboardFormatAvailable(format).is_err() {
                     continue;
@@ -206,7 +265,10 @@ struct ClipboardData {
 impl ClipboardData {
     fn copy(format: u32, bytes: &[u8]) -> Result<Self> {
         unsafe {
-            let data = Self { format, handle: GlobalAlloc(GMEM_MOVEABLE, bytes.len())? };
+            let data = Self {
+                format,
+                handle: GlobalAlloc(GMEM_MOVEABLE, bytes.len())?,
+            };
             let ptr = GlobalLock(data.handle).cast::<u8>();
             if ptr.is_null() {
                 bail!("could not allocate clipboard data");
@@ -232,30 +294,46 @@ impl Drop for ClipboardData {
     }
 }
 
-fn send_and_restore(send: impl FnOnce() -> Result<()>, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+fn send_and_restore(
+    send: impl FnOnce() -> Result<()>,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     send()?;
     restore()
 }
 
-fn restore_if_current(expected: u32, current: u32, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+fn restore_if_current(
+    expected: u32,
+    current: u32,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if current == expected {
         restore()?;
     }
     Ok(())
 }
 
-const MODIFIERS_TO_RELEASE: [VIRTUAL_KEY; 6] = [
-    VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
-];
+const MODIFIERS_TO_RELEASE: [VIRTUAL_KEY; 6] =
+    [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN];
 
 fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
-    let mut flags = if up { KEYEVENTF_KEYUP } else { Default::default() };
+    let mut flags = if up {
+        KEYEVENTF_KEYUP
+    } else {
+        Default::default()
+    };
     if [VK_RMENU, VK_LWIN, VK_RWIN].contains(&key) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
     }
 }
 

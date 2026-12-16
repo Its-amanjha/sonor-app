@@ -5,9 +5,13 @@ mod engine;
 #[cfg(windows)]
 mod hook;
 #[cfg(windows)]
+mod local_llm;
+#[cfg(windows)]
 mod paste;
 #[cfg(windows)]
 mod platform;
 
+#[cfg(windows)]
+pub use local_llm::LocalLlmCleaner;
 #[cfg(windows)]
 pub use platform::{DictationEngine, EngineControls};

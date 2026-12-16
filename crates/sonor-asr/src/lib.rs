@@ -1,7 +1,8 @@
 //! Local speech-to-text via whisper.cpp (whisper-rs).
 //! Expects 16 kHz mono f32 samples.
 
-use std::path::Path;
+use sonor_core::{AsrEngine, AudioClip};
+use std::{num::NonZeroUsize, path::Path};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 /// A transcript produced by speech recognition.
@@ -14,17 +15,30 @@ pub struct Transcript {
 /// A loaded whisper model ready to transcribe utterances.
 pub struct WhisperEngine {
     ctx: WhisperContext,
+    threads: i32,
 }
 
 impl WhisperEngine {
     /// Load a GGML/GGUF whisper model from `model_path`.
     pub fn load(model_path: &Path) -> anyhow::Result<Self> {
+        Self::load_with_threads(model_path, Self::default_thread_count())
+    }
+
+    pub fn default_thread_count() -> NonZeroUsize {
+        let threads = std::thread::available_parallelism().map_or(4, NonZeroUsize::get);
+        NonZeroUsize::new(threads.clamp(2, 8)).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    pub fn load_with_threads(model_path: &Path, threads: NonZeroUsize) -> anyhow::Result<Self> {
+        let threads = i32::try_from(threads.get())?;
         let path = model_path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("model path is not valid UTF-8"))?;
+        // Native debug logs can contain recognized tokens.
+        whisper_rs::install_logging_hooks();
         let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default())
             .map_err(|e| anyhow::anyhow!("failed to load whisper model: {e}"))?;
-        Ok(Self { ctx })
+        Ok(Self { ctx, threads })
     }
 
     /// Transcribe 16 kHz mono f32 samples.
@@ -42,11 +56,7 @@ impl WhisperEngine {
             .map_err(|e| anyhow::anyhow!("whisper create_state: {e}"))?;
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8) as i32;
-        params.set_n_threads(threads);
+        params.set_n_threads(self.threads);
         params.set_language(Some("en"));
         params.set_translate(false);
         params.set_print_special(false);
@@ -54,29 +64,38 @@ impl WhisperEngine {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
-        params.set_single_segment(true);
+        params.set_single_segment(false);
         params.set_no_context(true);
-        params.set_audio_ctx(0); // process full audio in single pass for speed
+        params.set_audio_ctx(0);
 
         state
             .full(params, pcm16k)
             .map_err(|e| anyhow::anyhow!("whisper full: {e}"))?;
 
         let n = state.full_n_segments();
-        let mut text = String::new();
+        let mut text = Vec::new();
         for i in 0..n {
-            if let Some(seg) = state.get_segment(i) {
-                if let Ok(seg_text) = seg.to_str() {
-                    text.push_str(seg_text);
-                }
-            }
+            let segment = state
+                .get_segment(i)
+                .ok_or_else(|| anyhow::anyhow!("missing whisper segment {i}"))?;
+            text.extend_from_slice(segment.to_bytes()?);
         }
 
-        let cleaned = sanitize_transcript(&text);
+        let cleaned = sanitize_transcript(&String::from_utf8_lossy(&text));
         Ok(Transcript {
             text: cleaned,
             confidence: None,
         })
+    }
+}
+
+impl AsrEngine for WhisperEngine {
+    fn name(&self) -> &str {
+        "Whisper"
+    }
+
+    fn transcribe(&self, clip: &AudioClip) -> anyhow::Result<String> {
+        Ok(self.transcribe(&clip.pcm16k)?.text)
     }
 }
 
@@ -102,10 +121,7 @@ fn sanitize_transcript(raw: &str) -> String {
             | "blank_audio"
             | "thank you for watching"
             | "thanks for watching"
-            | "thank you"
-            | "you"
             | "subtitles by"
-            | "bye"
     ) {
         return String::new();
     }
@@ -115,11 +131,29 @@ fn sanitize_transcript(raw: &str) -> String {
         let inside = &s[1..s.len() - 1].trim().to_lowercase();
         if matches!(
             inside.as_str(),
-            "silence" | "music" | "applause" | "laughter" | "whispering" | "inaudible" | "blank_audio"
+            "silence"
+                | "music"
+                | "applause"
+                | "laughter"
+                | "whispering"
+                | "inaudible"
+                | "blank_audio"
         ) {
             return String::new();
         }
     }
 
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_short_spoken_phrases() {
+        for phrase in ["Thank you.", "Bye!", "You."] {
+            assert_eq!(sanitize_transcript(phrase), phrase);
+        }
+    }
 }

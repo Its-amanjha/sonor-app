@@ -1,30 +1,21 @@
-//! Microphone capture for VoiceFlow.
-//!
-//! [`start`] opens the default input device and streams audio. While it runs it
-//! downmixes to mono, accumulates the whole utterance, and invokes a throttled
-//! callback with a small rolling window of RMS levels (0..1) for the pill's live
-//! waveform. [`CaptureHandle::stop`] returns the accumulated mono samples plus the
-//! device sample rate, ready for resampling to 16 kHz and handing to ASR.
+//! Default microphone capture and resampling for Sonor.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-/// Number of bars in the rolling waveform window (matches the pill's bar count).
 pub const WAVE_BARS: usize = 6;
-/// Emit the waveform at ~30 fps.
 const EMIT_INTERVAL: Duration = Duration::from_millis(33);
-/// Perceptual gain applied to raw RMS so speech fills the meter without clipping.
 const LEVEL_GAIN: f32 = 14.0;
 
-/// The captured audio for one utterance.
 #[derive(Clone, Debug)]
 pub struct CaptureResult {
-    /// Mono samples at `sample_rate` (device-native; resample before ASR).
     pub samples: Vec<f32>,
     pub sample_rate: u32,
 }
@@ -32,211 +23,323 @@ pub struct CaptureResult {
 impl CaptureResult {
     pub fn duration_secs(&self) -> f32 {
         if self.sample_rate == 0 {
-            0.0
-        } else {
-            self.samples.len() as f32 / self.sample_rate as f32
+            return 0.0;
         }
+        self.samples.len() as f32 / self.sample_rate as f32
+    }
+
+    /// Peak RMS of 20 ms windows in the original audio, before meter gain.
+    pub fn peak_rms(&self) -> f32 {
+        let window = (self.sample_rate as usize / 50).max(1);
+        self.samples
+            .chunks(window)
+            .map(|samples| {
+                rms(
+                    samples.iter().map(|sample| sample * sample).sum(),
+                    samples.len(),
+                )
+            })
+            .fold(0.0, f32::max)
+            .clamp(0.0, 1.0)
     }
 }
 
-/// A running capture. Drop or [`stop`](Self::stop) to end it.
+fn rms(squares: f32, frames: usize) -> f32 {
+    (squares / frames.max(1) as f32).sqrt()
+}
+
+/// A running capture. Drop or stop it to release the microphone.
 pub struct CaptureHandle {
-    stop_tx: Sender<()>,
-    join: Option<JoinHandle<Option<CaptureResult>>>,
+    stop_tx: Sender<Result<()>>,
+    join: Option<JoinHandle<Result<CaptureResult>>>,
 }
 
 impl CaptureHandle {
-    /// Stop capture and return the accumulated audio (None if the device failed).
-    pub fn stop(mut self) -> Option<CaptureResult> {
-        let _ = self.stop_tx.send(());
-        self.join.take().and_then(|h| h.join().ok().flatten())
+    pub fn stop(self) -> Option<CaptureResult> {
+        self.finish().ok()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn finish(mut self) -> Result<CaptureResult> {
+        let _ = self.stop_tx.send(Ok(()));
+        self.join
+            .take()
+            .context("microphone capture already stopped")?
+            .join()
+            .map_err(|_| anyhow!("microphone thread stopped unexpectedly"))?
     }
 }
 
 impl Drop for CaptureHandle {
     fn drop(&mut self) {
-        // If dropped without an explicit stop, still end the capture thread.
-        let _ = self.stop_tx.send(());
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
+        if let Some(join) = self.join.take() {
+            let _ = self.stop_tx.send(Ok(()));
+            let _ = join.join();
         }
     }
 }
 
-/// Start capturing from the default input device.
-///
-/// `on_bars` is called ~30x/second with `WAVE_BARS` RMS levels in `[0, 1]`
-/// (oldest→newest), from the audio thread. Returns once the stream is playing.
-pub fn start<F>(on_bars: F) -> anyhow::Result<CaptureHandle>
+/// Open the default input stream and report throttled rolling RMS levels.
+pub fn start<F>(on_bars: F) -> Result<CaptureHandle>
 where
     F: Fn(&[f32]) + Send + 'static,
 {
-    let (stop_tx, stop_rx) = channel::<()>();
-    let (ready_tx, ready_rx) = channel::<anyhow::Result<()>>();
-
-    let join = std::thread::spawn(move || -> Option<CaptureResult> {
-        let host = cpal::default_host();
-        let device = match host.default_input_device() {
-            Some(d) => d,
-            None => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("no default input device")));
-                return None;
+    let (stop_tx, stop_rx) = channel();
+    let (ready_tx, ready_rx) = channel();
+    let error_tx = stop_tx.clone();
+    let join = thread::Builder::new()
+        .name("sonor-microphone".into())
+        .spawn(move || {
+            let samples = Arc::new(Mutex::new(Vec::new()));
+            let started = open_stream(Arc::clone(&samples), error_tx, on_bars);
+            let (stream, sample_rate) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return Err(anyhow!("could not open microphone"));
+                }
+            };
+            if ready_tx.send(Ok(())).is_err() {
+                return Err(anyhow!("capture owner exited during microphone startup"));
             }
-        };
-        let supported = match device.default_input_config() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("no default input config: {e}")));
-                return None;
+
+            let status = stop_rx
+                .recv()
+                .context("microphone control channel closed")?;
+            drop(stream);
+            status?;
+            if let Some(error) = stop_rx.try_iter().find_map(Result::err) {
+                return Err(error);
             }
-        };
-
-        let sample_format = supported.sample_format();
-        let sample_rate = supported.sample_rate().0;
-        let channels = supported.channels().max(1) as usize;
-        let config = supported.config();
-
-        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
-        let buf_cb = buffer.clone();
-
-        let mut ring: VecDeque<f32> = VecDeque::from(vec![0.0f32; WAVE_BARS]);
-        let mut last_emit = Instant::now();
-        let err_fn = |e| eprintln!("[voiceflow-audio] stream error: {e}");
-
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let frames = data.len() / channels;
-                    let mut sumsq = 0.0f32;
-                    {
-                        let mut buf = buf_cb.lock().unwrap();
-                        buf.reserve(frames);
-                        for f in 0..frames {
-                            let mut acc = 0.0f32;
-                            for c in 0..channels {
-                                acc += data[f * channels + c];
-                            }
-                            let mono = acc / channels as f32;
-                            buf.push(mono);
-                            sumsq += mono * mono;
-                        }
-                    }
-                    if last_emit.elapsed() >= EMIT_INTERVAL {
-                        last_emit = Instant::now();
-                        let rms = if frames > 0 {
-                            (sumsq / frames as f32).sqrt()
-                        } else {
-                            0.0
-                        };
-                        let level = (rms * LEVEL_GAIN).clamp(0.0, 1.0);
-                        ring.pop_front();
-                        ring.push_back(level);
-                        let bars: Vec<f32> = ring.iter().copied().collect();
-                        on_bars(&bars);
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let frames = data.len() / channels;
-                    let mut sumsq = 0.0f32;
-                    {
-                        let mut buf = buf_cb.lock().unwrap();
-                        buf.reserve(frames);
-                        for f in 0..frames {
-                            let mut acc = 0.0f32;
-                            for c in 0..channels {
-                                acc += data[f * channels + c] as f32 / 32768.0;
-                            }
-                            let mono = acc / channels as f32;
-                            buf.push(mono);
-                            sumsq += mono * mono;
-                        }
-                    }
-                    if last_emit.elapsed() >= EMIT_INTERVAL {
-                        last_emit = Instant::now();
-                        let rms = if frames > 0 {
-                            (sumsq / frames as f32).sqrt()
-                        } else {
-                            0.0
-                        };
-                        let level = (rms * LEVEL_GAIN).clamp(0.0, 1.0);
-                        ring.pop_front();
-                        ring.push_back(level);
-                        let bars: Vec<f32> = ring.iter().copied().collect();
-                        on_bars(&bars);
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            other => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("unsupported sample format {other:?}")));
-                return None;
-            }
-        };
-
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("failed to build input stream: {e}")));
-                return None;
-            }
-        };
-        if let Err(e) = stream.play() {
-            let _ = ready_tx.send(Err(anyhow::anyhow!("failed to start stream: {e}")));
-            return None;
-        }
-        let _ = ready_tx.send(Ok(()));
-
-        // Keep the stream alive on this thread until asked to stop.
-        let _ = stop_rx.recv();
-        drop(stream);
-
-        let samples = std::mem::take(&mut *buffer.lock().unwrap());
-        Some(CaptureResult {
-            samples,
-            sample_rate,
-        })
-    });
+            let samples = std::mem::take(
+                &mut *samples
+                    .lock()
+                    .map_err(|_| anyhow!("microphone sample buffer unavailable"))?,
+            );
+            Ok(CaptureResult {
+                samples,
+                sample_rate,
+            })
+        })?;
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(CaptureHandle {
             stop_tx,
             join: Some(join),
         }),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(anyhow::anyhow!("capture thread exited before starting")),
+        result => {
+            let _ = join.join();
+            result.context("capture thread exited before starting")??;
+            Err(anyhow!("capture thread did not start"))
+        }
     }
 }
 
-/// Resample mono `input` from `src_rate` to 16 kHz using linear interpolation.
+fn open_stream<F>(
+    samples: Arc<Mutex<Vec<f32>>>,
+    error_tx: Sender<Result<()>>,
+    on_bars: F,
+) -> Result<(Stream, u32)>
+where
+    F: Fn(&[f32]) + Send + 'static,
+{
+    let device = cpal::default_host()
+        .default_input_device()
+        .context("no default input device")?;
+    let supported = device
+        .default_input_config()
+        .context("no default input config")?;
+    let config = supported.config();
+
+    macro_rules! build {
+        ($sample:ty) => {
+            build_stream::<$sample, _>(&device, &config, samples, error_tx, on_bars)
+        };
+    }
+    let stream = match supported.sample_format() {
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::I64 => build!(i64),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::U32 => build!(u32),
+        SampleFormat::U64 => build!(u64),
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::F64 => build!(f64),
+        other => return Err(anyhow!("unsupported sample format {other:?}")),
+    }
+    .context("could not build microphone stream")?;
+    stream.play().context("could not start microphone stream")?;
+    Ok((stream, config.sample_rate.0))
+}
+
+fn build_stream<T, F>(
+    device: &Device,
+    config: &StreamConfig,
+    samples: Arc<Mutex<Vec<f32>>>,
+    error_tx: Sender<Result<()>>,
+    on_bars: F,
+) -> Result<Stream, cpal::BuildStreamError>
+where
+    T: SizedSample + Sample,
+    f32: FromSample<T>,
+    F: Fn(&[f32]) + Send + 'static,
+{
+    let channels = usize::from(config.channels).max(1);
+    let mut ring = VecDeque::from([0.0; WAVE_BARS]);
+    let mut last_emit = Instant::now();
+    let buffer_error = error_tx.clone();
+    device.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            let Ok(mut buffer) = samples.lock() else {
+                let _ = buffer_error.send(Err(anyhow!("microphone sample buffer unavailable")));
+                return;
+            };
+            let first = buffer.len();
+            downmix(data, channels, &mut buffer);
+            if last_emit.elapsed() >= EMIT_INTERVAL {
+                last_emit = Instant::now();
+                let frames = &buffer[first..];
+                let level = rms(
+                    frames.iter().map(|sample| sample * sample).sum(),
+                    frames.len(),
+                );
+                drop(buffer);
+                ring.pop_front();
+                ring.push_back((level * LEVEL_GAIN).clamp(0.0, 1.0));
+                on_bars(ring.make_contiguous());
+            }
+        },
+        move |error| {
+            let _ = error_tx.send(Err(anyhow!("microphone stream failed: {error}")));
+        },
+        None,
+    )
+}
+
+fn downmix<T: Sample>(data: &[T], channels: usize, output: &mut Vec<f32>)
+where
+    f32: FromSample<T>,
+{
+    output.extend(data.chunks_exact(channels).map(|frame| {
+        frame
+            .iter()
+            .map(|&sample| sample.to_sample::<f32>())
+            .sum::<f32>()
+            / channels as f32
+    }));
+}
+
+/// Resample mono input to 16 kHz, low-pass filtering before downsampling.
 pub fn resample_to_16k(input: &[f32], src_rate: u32) -> Vec<f32> {
     const DST: u32 = 16_000;
     if src_rate == DST || src_rate == 0 || input.is_empty() {
         return input.to_vec();
     }
-    let ratio = DST as f64 / src_rate as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 / ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
-        let a = input.get(idx).copied().unwrap_or(0.0);
-        let b = input.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
-    }
-    out
+
+    let taps = (src_rate > DST).then(|| low_pass(src_rate));
+    let sample_at = |center: usize| {
+        if let Some(taps) = &taps {
+            let radius = taps.len() / 2;
+            taps.iter()
+                .enumerate()
+                .map(|(i, &tap)| {
+                    let index = (center + i).saturating_sub(radius).min(input.len() - 1);
+                    input[index] * tap
+                })
+                .sum()
+        } else {
+            input[center.min(input.len() - 1)]
+        }
+    };
+    let output_len =
+        (input.len() as u64 * u64::from(DST) + u64::from(src_rate) / 2) / u64::from(src_rate);
+    (0..output_len)
+        .map(|i| {
+            let numerator = i * u64::from(src_rate);
+            let index = (numerator / u64::from(DST)) as usize;
+            let a = sample_at(index);
+            let remainder = numerator % u64::from(DST);
+            if remainder == 0 {
+                return a;
+            }
+            let fraction = remainder as f32 / DST as f32;
+            a + (sample_at(index + 1) - a) * fraction
+        })
+        .collect()
+}
+
+fn low_pass(sample_rate: u32) -> Vec<f32> {
+    // A Blackman-windowed sinc with a transition band centered at 7.4 kHz.
+    let radius = (sample_rate / 500) as i32;
+    let cutoff = 7_400.0 / sample_rate as f64;
+    let mut taps: Vec<_> = (-radius..=radius)
+        .map(|n| {
+            let phase = std::f64::consts::PI * f64::from(n);
+            let sinc = if n == 0 {
+                2.0 * cutoff
+            } else {
+                (2.0 * cutoff * phase).sin() / phase
+            };
+            let angle = phase / f64::from(radius);
+            (sinc * (0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos())) as f32
+        })
+        .collect();
+    let sum: f32 = taps.iter().sum();
+    taps.iter_mut().for_each(|tap| *tap /= sum);
+    taps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_10khz_alias_when_downsampling_48khz() {
+        let input: Vec<_> = (0..48_000)
+            .map(|i| (std::f32::consts::TAU * 10_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let output = resample_to_16k(&input, 48_000);
+        let interior = &output[100..output.len() - 100];
+        let rms = (interior.iter().map(|x| x * x).sum::<f32>() / interior.len() as f32).sqrt();
+        assert!(rms < 0.02, "aliased tone RMS = {rms}");
+    }
+
+    #[test]
+    fn preserves_a_voice_band_tone_when_downsampling() {
+        let input: Vec<_> = (0..48_000)
+            .map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let output = resample_to_16k(&input, 48_000);
+        let interior = &output[100..output.len() - 100];
+        let level = rms(
+            interior.iter().map(|sample| sample * sample).sum(),
+            interior.len(),
+        );
+        assert!((level - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+    }
+
+    #[test]
+    fn downmixes_unsigned_and_float_samples_to_normalized_mono() {
+        let mut output = Vec::new();
+        downmix(&[0u16, 32768, 32768, 32768], 2, &mut output);
+        downmix(&[-0.5f64, 1.0], 2, &mut output);
+        assert_eq!(output, [-0.5, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn peak_rms_measures_the_loudest_window_without_meter_gain() {
+        let audio = CaptureResult {
+            samples: [vec![0.1; 320], vec![0.5; 320], vec![0.0; 160]].concat(),
+            sample_rate: 16_000,
+        };
+        assert!((audio.peak_rms() - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn resample_48k_to_16k_thirds_the_length() {

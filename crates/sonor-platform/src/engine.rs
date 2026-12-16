@@ -1,7 +1,9 @@
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Mutex, MutexGuard,
     },
     thread,
     time::{Duration, Instant},
@@ -42,7 +44,7 @@ pub(crate) trait CaptureBackend {
     fn keyboard_held(&self) -> bool;
     fn start(&mut self, events: Sender<EngineEvent>) -> Result<Self::Capture>;
     fn capture_finished(&self, capture: &Self::Capture) -> bool;
-    fn stop(&mut self, capture: Self::Capture) -> Result<Self::Audio>;
+    fn stop(&mut self, capture: Self::Capture) -> Result<(Self::Audio, Option<anyhow::Error>)>;
 }
 
 pub(crate) trait Processor: Send {
@@ -50,9 +52,46 @@ pub(crate) trait Processor: Send {
     type Target: Send;
 
     fn warm_up(&mut self) -> Result<()>;
-    fn transcribe(&mut self, audio: Self::Audio) -> Result<(String, f32)>;
+    fn transcribe(&mut self, audio: Self::Audio) -> Result<Transcription>;
+    fn clean(&mut self, text: &str, peak_rms: f32) -> String;
     fn app(&self, target: &Self::Target) -> Option<String>;
-    fn paste(&self, target: Self::Target, text: &str) -> Result<()>;
+    fn paste(&self, target: Self::Target, text: &str, recording: &Recording) -> Result<()>;
+}
+
+// Capture and native input injection share this short critical section.
+// Clipboard preparation and restoration are outside it.
+#[derive(Default)]
+pub(crate) struct Recording(Mutex<bool>);
+
+impl Recording {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        match self.0.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        }
+    }
+
+    fn set(&self, active: bool) {
+        *self.lock() = active;
+    }
+
+    fn active(&self) -> bool {
+        *self.lock()
+    }
+
+    pub(crate) fn while_idle<T>(&self, inject: impl FnOnce() -> T) -> Option<T> {
+        let active = self.lock();
+        if *active {
+            return None;
+        }
+        Some(inject())
+    }
+}
+
+pub(crate) struct Transcription {
+    pub text: String,
+    pub duration_secs: f32,
+    pub peak_rms: f32,
 }
 
 pub(crate) fn run<B, P>(
@@ -66,7 +105,7 @@ pub(crate) fn run<B, P>(
     B: CaptureBackend,
     P: Processor<Audio = B::Audio, Target = B::Target>,
 {
-    let recording = AtomicBool::new(false);
+    let recording = Recording::default();
     thread::scope(|scope| {
         let (queue, jobs) = mpsc::channel();
         let (command_tx, command_rx) = commands;
@@ -80,7 +119,7 @@ pub(crate) fn run<B, P>(
                     let _ = command_tx.send(Command::StartupFailed);
                 }
 
-                while let Ok((audio, target)) = jobs.recv() {
+                while let Ok(((audio, capture_error), target)) = jobs.recv() {
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
@@ -92,6 +131,12 @@ pub(crate) fn run<B, P>(
                         stopping,
                         recording,
                     );
+                    let state = if let Some(error) = capture_error {
+                        failed(&worker_events, error);
+                        ProcessingState::Failed
+                    } else {
+                        state
+                    };
                     let _ = command_tx.send(Command::Processed(state));
                 }
             });
@@ -120,12 +165,12 @@ pub(crate) fn run<B, P>(
                     if !was_held && held != 0 {
                         let started = Instant::now();
                         let target = backend.target();
-                        recording.store(true, Ordering::Release);
+                        recording.set(true);
                         bar(&events, BarState::Recording);
                         match backend.start(events.clone()) {
                             Ok(capture) => session = Some((capture, target, started)),
                             Err(error) => {
-                                recording.store(false, Ordering::Release);
+                                recording.set(false);
                                 failed(&events, error);
                                 bar(&events, BarState::Error);
                             }
@@ -174,7 +219,7 @@ pub(crate) fn run<B, P>(
             if must_stop {
                 if let Some((capture, target, _)) = session.take() {
                     let audio = backend.stop(capture);
-                    recording.store(false, Ordering::Release);
+                    recording.set(false);
                     if audio.is_ok() {
                         bar(&events, BarState::Transcribing);
                     }
@@ -198,7 +243,7 @@ pub(crate) fn run<B, P>(
         if session.take().is_some() || pending != 0 {
             bar(&events, BarState::Idle);
         }
-        recording.store(false, Ordering::Release);
+        recording.set(false);
         drop(queue);
     });
 }
@@ -209,12 +254,34 @@ fn process<P: Processor>(
     target: P::Target,
     events: &Sender<EngineEvent>,
     stopping: &AtomicBool,
-    recording: &AtomicBool,
+    recording: &Recording,
 ) -> ProcessingState {
-    let (text, duration_secs) = match processor.transcribe(audio) {
+    let transcription = catch_unwind(AssertUnwindSafe(|| processor.transcribe(audio)))
+        .unwrap_or_else(|_| Err(anyhow!("transcription panicked")));
+    let Transcription {
+        text: raw,
+        duration_secs,
+        peak_rms,
+    } = match transcription {
         Ok(result) => result,
         Err(error) => {
             failed(events, error);
+            return ProcessingState::Failed;
+        }
+    };
+    if raw.trim().is_empty() {
+        return ProcessingState::Empty;
+    }
+    let app = processor.app(&target);
+    let text = match catch_unwind(AssertUnwindSafe(|| processor.clean(&raw, peak_rms))) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = events.send(EngineEvent::Completed {
+                text: raw,
+                duration_secs,
+                app,
+            });
+            failed(events, anyhow!("dictation cleanup panicked"));
             return ProcessingState::Failed;
         }
     };
@@ -222,16 +289,14 @@ fn process<P: Processor>(
         return ProcessingState::Empty;
     }
 
-    let app = processor.app(&target);
-    // Pasting can release modifiers. Wait until they are no longer being used
-    // to record the next utterance, without holding up capture.
-    while recording.load(Ordering::Acquire) && !stopping.load(Ordering::Acquire) {
+    // Defer delivery during a new recording without blocking capture.
+    while recording.active() && !stopping.load(Ordering::Acquire) {
         thread::sleep(POLL_INTERVAL);
     }
     let paste = if stopping.load(Ordering::Acquire) {
         Ok(())
     } else {
-        processor.paste(target, &text)
+        processor.paste(target, &text, recording)
     };
     let _ = events.send(EngineEvent::Completed {
         text,

@@ -48,22 +48,28 @@ fn rms(squares: f32, frames: usize) -> f32 {
     (squares / frames.max(1) as f32).sqrt()
 }
 
+/// Audio retained up to the end of the stream, including on a device error.
+pub struct CaptureCompletion {
+    pub audio: CaptureResult,
+    pub error: Option<anyhow::Error>,
+}
+
 /// A running capture. Drop or stop it to release the microphone.
 pub struct CaptureHandle {
     stop_tx: Sender<Result<()>>,
-    join: Option<JoinHandle<Result<CaptureResult>>>,
+    join: Option<JoinHandle<Result<CaptureCompletion>>>,
 }
 
 impl CaptureHandle {
     pub fn stop(self) -> Option<CaptureResult> {
-        self.finish().ok()
+        self.finish().ok().map(|completed| completed.audio)
     }
 
     pub fn is_finished(&self) -> bool {
         self.join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub fn finish(mut self) -> Result<CaptureResult> {
+    pub fn finish(mut self) -> Result<CaptureCompletion> {
         let _ = self.stop_tx.send(Ok(()));
         self.join
             .take()
@@ -108,21 +114,13 @@ where
 
             let status = stop_rx
                 .recv()
-                .context("microphone control channel closed")?;
+                .context("microphone control channel closed")
+                .and_then(|status| status);
             drop(stream);
-            status?;
-            if let Some(error) = stop_rx.try_iter().find_map(Result::err) {
-                return Err(error);
-            }
-            let samples = std::mem::take(
-                &mut *samples
-                    .lock()
-                    .map_err(|_| anyhow!("microphone sample buffer unavailable"))?,
-            );
-            Ok(CaptureResult {
-                samples,
-                sample_rate,
-            })
+            let error = status
+                .err()
+                .or_else(|| stop_rx.try_iter().find_map(Result::err));
+            finish_capture(&samples, sample_rate, error)
         })?;
 
     match ready_rx.recv() {
@@ -136,6 +134,25 @@ where
             Err(anyhow!("capture thread did not start"))
         }
     }
+}
+
+fn finish_capture(
+    buffer: &Mutex<Vec<f32>>,
+    sample_rate: u32,
+    error: Option<anyhow::Error>,
+) -> Result<CaptureCompletion> {
+    let samples = std::mem::take(
+        &mut *buffer
+            .lock()
+            .map_err(|_| anyhow!("microphone sample buffer unavailable"))?,
+    );
+    Ok(CaptureCompletion {
+        audio: CaptureResult {
+            samples,
+            sample_rate,
+        },
+        error,
+    })
 }
 
 fn open_stream<F>(
@@ -298,6 +315,15 @@ fn low_pass(sample_rate: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_failure_retains_already_recorded_samples() {
+        let buffer = Mutex::new(vec![0.2, -0.3, 0.4]);
+        let result = finish_capture(&buffer, 48_000, Some(anyhow!("device disconnected"))).unwrap();
+        assert_eq!(result.audio.samples, [0.2, -0.3, 0.4]);
+        assert_eq!(result.audio.sample_rate, 48_000);
+        assert_eq!(result.error.unwrap().to_string(), "device disconnected");
+    }
 
     #[test]
     fn rejects_10khz_alias_when_downsampling_48khz() {

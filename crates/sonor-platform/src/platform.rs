@@ -16,7 +16,9 @@ use sonor_asr::WhisperEngine;
 use sonor_core::{AsrEngine, AudioClip, EngineEvent};
 
 use crate::{
-    engine::{self, CaptureBackend, Command, Processor, Source, MAX_RECORDING},
+    engine::{
+        self, CaptureBackend, Command, Processor, Recording, Source, Transcription, MAX_RECORDING,
+    },
     hook::{self, KeyboardHook},
     paste::Foreground,
 };
@@ -162,8 +164,9 @@ impl CaptureBackend for WindowsCapture {
         capture.is_finished()
     }
 
-    fn stop(&mut self, capture: Self::Capture) -> Result<Self::Audio> {
-        capture.finish()
+    fn stop(&mut self, capture: Self::Capture) -> Result<(Self::Audio, Option<anyhow::Error>)> {
+        let completed = capture.finish()?;
+        Ok((completed.audio, completed.error))
     }
 }
 
@@ -187,9 +190,13 @@ impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
         Ok(())
     }
 
-    fn transcribe(&mut self, audio: Self::Audio) -> Result<(String, f32)> {
+    fn transcribe(&mut self, audio: Self::Audio) -> Result<Transcription> {
         if audio.samples.is_empty() {
-            return Ok((String::new(), 0.0));
+            return Ok(Transcription {
+                text: String::new(),
+                duration_secs: 0.0,
+                peak_rms: 0.0,
+            });
         }
         self.warm_up()?;
         let clip = AudioClip {
@@ -199,14 +206,22 @@ impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
         };
         let model = self.model.as_ref().context("speech model unavailable")?;
         let transcript = model.transcribe(&clip).context("transcription failed")?;
-        Ok(((self.clean)(&transcript, clip.peak_rms), clip.duration_secs))
+        Ok(Transcription {
+            text: transcript,
+            duration_secs: clip.duration_secs,
+            peak_rms: clip.peak_rms,
+        })
+    }
+
+    fn clean(&mut self, text: &str, peak_rms: f32) -> String {
+        (self.clean)(text, peak_rms)
     }
 
     fn app(&self, target: &Self::Target) -> Option<String> {
         target.app()
     }
 
-    fn paste(&self, target: Self::Target, text: &str) -> Result<()> {
-        target.paste(text)
+    fn paste(&self, target: Self::Target, text: &str, recording: &Recording) -> Result<()> {
+        target.paste(text, recording)
     }
 }

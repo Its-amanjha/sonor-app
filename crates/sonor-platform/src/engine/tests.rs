@@ -44,11 +44,11 @@ impl CaptureBackend for FakeCapture {
             .is_some_and(|device| device.load(Ordering::Acquire))
     }
 
-    fn stop(&mut self, capture: usize) -> Result<usize> {
-        if self.capture_finished(&capture) {
-            return Err(anyhow!("microphone disconnected"));
-        }
-        Ok(capture)
+    fn stop(&mut self, capture: usize) -> Result<(usize, Option<anyhow::Error>)> {
+        let error = self
+            .capture_finished(&capture)
+            .then(|| anyhow!("microphone disconnected"));
+        Ok((capture, error))
     }
 }
 
@@ -57,6 +57,8 @@ struct FakeProcessor {
     first_transcription: Option<(Sender<()>, Receiver<()>)>,
     warmup_fails: bool,
     model_fails_once: bool,
+    model_panics_once: bool,
+    clean_panics_once: bool,
     paste_fails: bool,
 }
 
@@ -71,22 +73,36 @@ impl Processor for FakeProcessor {
         Ok(())
     }
 
-    fn transcribe(&mut self, capture: usize) -> Result<(String, f32)> {
+    fn transcribe(&mut self, capture: usize) -> Result<Transcription> {
         if let Some((started, release)) = self.first_transcription.take() {
             started.send(())?;
             release.recv_timeout(TIMEOUT)?;
         }
+        if std::mem::take(&mut self.model_panics_once) {
+            panic!("panic in model");
+        }
         if std::mem::take(&mut self.model_fails_once) {
             return Err(anyhow!("model failed"));
         }
-        Ok((format!("Dictation {capture}"), 0.5))
+        Ok(Transcription {
+            text: format!("Dictation {capture}"),
+            duration_secs: 0.5,
+            peak_rms: 0.2,
+        })
+    }
+
+    fn clean(&mut self, text: &str, _: f32) -> String {
+        if std::mem::take(&mut self.clean_panics_once) {
+            panic!("panic in cleanup");
+        }
+        text.to_owned()
     }
 
     fn app(&self, _: &()) -> Option<String> {
         Some("editor.exe".into())
     }
 
-    fn paste(&self, _: (), _: &str) -> Result<()> {
+    fn paste(&self, _: (), _: &str, _: &Recording) -> Result<()> {
         if self.paste_fails {
             return Err(anyhow!("could not open clipboard"));
         }
@@ -323,6 +339,8 @@ fn disconnected_microphone_reports_failure_while_still_held() {
     engine.hold(Source::Ui, true);
     engine.bar(BarState::Recording);
     disconnected.store(true, Ordering::Release);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
     engine.failed("microphone disconnected");
     engine.shutdown();
 }
@@ -374,4 +392,72 @@ fn background_model_startup_failure_is_reported_before_any_recording() {
     );
     engine.failed("model missing at startup");
     engine.shutdown();
+}
+
+#[test]
+fn model_panic_reports_an_error_and_the_worker_accepts_the_next_dictation() {
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor {
+            model_panics_once: true,
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.failed("transcription panicked");
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(2);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    engine.shutdown();
+}
+
+#[test]
+fn cleanup_panic_preserves_recognized_text_and_only_fails_that_dictation() {
+    let engine = TestEngine::spawn(
+        FakeCapture::default(),
+        FakeProcessor {
+            clean_panics_once: true,
+            ..Default::default()
+        },
+        MAX_RECORDING,
+    );
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.failed("dictation cleanup panicked");
+
+    engine.hold(Source::Ui, true);
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Recording);
+    engine.bar(BarState::Transcribing);
+    engine.completed(2);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    engine.shutdown();
+}
+
+#[test]
+fn recording_started_after_clipboard_preparation_prevents_injection() {
+    let recording = Recording::default();
+    assert!(!recording.active());
+    // Capture begins after the worker's first check, during clipboard preparation.
+    recording.set(true);
+    assert_eq!(
+        recording.while_idle(|| panic!("injected into an active recording")),
+        None::<()>
+    );
+    recording.set(false);
+    assert_eq!(recording.while_idle(|| 1), Some(1));
 }

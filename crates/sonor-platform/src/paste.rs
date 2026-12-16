@@ -1,4 +1,8 @@
-use std::{mem::size_of, slice, thread, time::Duration};
+use std::{
+    mem::size_of,
+    slice, thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use windows::{
@@ -21,8 +25,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU,
-                VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
+                KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+                VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, GetForegroundWindow, GetGUIThreadInfo,
@@ -32,6 +36,8 @@ use windows::{
         },
     },
 };
+
+use crate::engine::Recording;
 
 const TEXT_FORMAT: u32 = CF_UNICODETEXT.0 as u32;
 
@@ -75,7 +81,7 @@ impl Foreground {
         foreground_app(self.pid)
     }
 
-    pub(crate) fn paste(self, text: &str) -> Result<()> {
+    pub(crate) fn paste(self, text: &str, recording: &Recording) -> Result<()> {
         if self.pid == unsafe { GetCurrentProcessId() } {
             return Ok(());
         }
@@ -91,7 +97,7 @@ impl Foreground {
         let replacement = ClipboardData::copy(TEXT_FORMAT, &text)?;
         let (saved, sequence) = {
             let clipboard = OpenClipboardGuard::new(&owner)?;
-            let saved = clipboard.snapshot(private_format)?;
+            let saved = clipboard.snapshot(private_format);
             clipboard.empty()?;
             if let Err(error) = privacy_marker
                 .publish()
@@ -106,13 +112,31 @@ impl Foreground {
 
         send_and_restore(
             || {
-                if self.thread == 0 || self != Self::current() {
-                    bail!("dictation target changed. Text is on the clipboard");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if self.thread == 0 || self != Self::current() {
+                        bail!("dictation target changed. Text is on the clipboard");
+                    }
+                    if unsafe { GetClipboardSequenceNumber() } != sequence {
+                        bail!("clipboard changed before paste");
+                    }
+                    let sent = recording
+                        .while_idle(|| {
+                            if paste_keys_blocked(key_down) {
+                                return Ok(false);
+                            }
+                            send_paste()?;
+                            Ok::<_, anyhow::Error>(true)
+                        })
+                        .transpose()?;
+                    if sent == Some(true) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("release held keys to paste dictation. Text is on the clipboard");
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                if unsafe { GetClipboardSequenceNumber() } != sequence {
-                    bail!("clipboard changed before paste");
-                }
-                send_paste()
             },
             || {
                 // Paste is asynchronous. Give the receiving app time to read the text.
@@ -200,36 +224,17 @@ impl<'a> OpenClipboardGuard<'a> {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    fn snapshot(&self, private_format: u32) -> Result<ClipboardSnapshot> {
-        let mut data = Vec::new();
-        // These formats use movable global memory. Other clipboard formats can
-        // contain GDI handles or owner-defined data and require different handling.
-        for format in [
+    fn snapshot(&self, private_format: u32) -> ClipboardSnapshot {
+        // These formats use movable global memory. Other formats may contain
+        // GDI handles or owner-defined data that require different handling.
+        let formats = [
             private_format,
             TEXT_FORMAT,
             CF_DIBV5.0 as u32,
             CF_DIB.0 as u32,
             CF_HDROP.0 as u32,
-        ] {
-            unsafe {
-                if IsClipboardFormatAvailable(format).is_err() {
-                    continue;
-                }
-                let source = HGLOBAL(GetClipboardData(format)?.0);
-                let len = GlobalSize(source);
-                if len == 0 || len > isize::MAX as usize {
-                    bail!("could not determine clipboard data size");
-                }
-                let ptr = GlobalLock(source).cast::<u8>();
-                if ptr.is_null() {
-                    bail!("could not read clipboard data");
-                }
-                let copy = ClipboardData::copy(format, slice::from_raw_parts(ptr, len));
-                let _ = GlobalUnlock(source);
-                data.push(copy?);
-            }
-        }
-        Ok(ClipboardSnapshot(data))
+        ];
+        ClipboardSnapshot(snapshot_formats(formats, read_clipboard_format))
     }
 
     fn empty(&self) -> Result<()> {
@@ -240,6 +245,36 @@ impl<'a> OpenClipboardGuard<'a> {
 impl Drop for OpenClipboardGuard<'_> {
     fn drop(&mut self) {
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn snapshot_formats<T>(
+    formats: impl IntoIterator<Item = u32>,
+    mut read: impl FnMut(u32) -> Result<Option<T>>,
+) -> Vec<T> {
+    formats
+        .into_iter()
+        .filter_map(|format| read(format).ok().flatten())
+        .collect()
+}
+
+fn read_clipboard_format(format: u32) -> Result<Option<ClipboardData>> {
+    unsafe {
+        if IsClipboardFormatAvailable(format).is_err() {
+            return Ok(None);
+        }
+        let source = HGLOBAL(GetClipboardData(format)?.0);
+        let len = GlobalSize(source);
+        if len == 0 || len > isize::MAX as usize {
+            bail!("could not determine clipboard data size");
+        }
+        let ptr = GlobalLock(source).cast::<u8>();
+        if ptr.is_null() {
+            bail!("could not read clipboard data");
+        }
+        let copy = ClipboardData::copy(format, slice::from_raw_parts(ptr, len));
+        let _ = GlobalUnlock(source);
+        copy.map(Some)
     }
 }
 
@@ -313,18 +348,26 @@ fn restore_if_current(
     Ok(())
 }
 
-const MODIFIERS_TO_RELEASE: [VIRTUAL_KEY; 6] =
-    [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN];
+// Do not synthesize key-up for a held modifier. It can also belong to a
+// push-to-talk chord that started after transcription was ready to paste.
+fn paste_keys_blocked(is_down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    [
+        VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN, VK_V,
+    ]
+    .into_iter()
+    .any(is_down)
+}
+
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(key.0.into()) }) < 0
+}
 
 fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
-    let mut flags = if up {
+    let flags = if up {
         KEYEVENTF_KEYUP
     } else {
         Default::default()
     };
-    if [VK_RMENU, VK_LWIN, VK_RWIN].contains(&key) {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -339,9 +382,6 @@ fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
 
 fn paste_keys(is_down: impl Fn(VIRTUAL_KEY) -> bool) -> Vec<INPUT> {
     let mut inputs = Vec::new();
-    for key in MODIFIERS_TO_RELEASE.into_iter().filter(|&key| is_down(key)) {
-        inputs.push(key_event(key, true));
-    }
     let insert_ctrl = !is_down(VK_LCONTROL) && !is_down(VK_RCONTROL);
     if insert_ctrl {
         inputs.push(key_event(VK_LCONTROL, false));
@@ -354,17 +394,22 @@ fn paste_keys(is_down: impl Fn(VIRTUAL_KEY) -> bool) -> Vec<INPUT> {
 }
 
 fn send_paste() -> Result<()> {
-    let inputs = paste_keys(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0);
+    let inputs = paste_keys(key_down);
     let size = size_of::<INPUT>() as i32;
     let sent = unsafe { SendInput(&inputs, size) } as usize;
     if sent == inputs.len() {
         return Ok(());
     }
 
-    // Release any synthetic downstroke accepted before a partial failure.
-    for input in &inputs[..sent] {
+    // Release only synthetic downstrokes whose matching upstroke was not sent.
+    let accepted = &inputs[..sent];
+    for (index, input) in accepted.iter().enumerate() {
         let key = unsafe { input.Anonymous.ki };
-        if !key.dwFlags.contains(KEYEVENTF_KEYUP) {
+        let released = accepted[index + 1..].iter().any(|input| {
+            let event = unsafe { input.Anonymous.ki };
+            event.wVk == key.wVk && event.dwFlags.contains(KEYEVENTF_KEYUP)
+        });
+        if !key.dwFlags.contains(KEYEVENTF_KEYUP) && !released {
             let _ = unsafe { SendInput(&[key_event(key.wVk, true)], size) };
         }
     }

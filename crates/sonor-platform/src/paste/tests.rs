@@ -32,7 +32,8 @@ fn send_or_focus_failure_leaves_dictation_on_clipboard() {
 }
 
 #[test]
-fn releases_only_held_modifiers_and_reuses_held_control() {
+fn paste_does_not_release_a_physical_alt_key() {
+    assert!(paste_keys_blocked(|key| key == VK_RMENU));
     let inputs = paste_keys(|key| key == VK_RMENU || key == VK_RCONTROL);
     let keys: Vec<_> = inputs
         .iter()
@@ -41,7 +42,7 @@ fn releases_only_held_modifiers_and_reuses_held_control() {
             (event.wVk, event.dwFlags.contains(KEYEVENTF_KEYUP))
         })
         .collect();
-    assert_eq!(keys, [(VK_RMENU, true), (VK_V, false), (VK_V, true)]);
+    assert_eq!(keys, [(VK_V, false), (VK_V, true)]);
 }
 
 #[test]
@@ -53,11 +54,24 @@ fn self_target_skips_clipboard_entirely() {
         pid: unsafe { GetCurrentProcessId() },
     };
     target
-        .paste("Sonor receives this through Completed")
+        .paste(
+            "Sonor receives this through Completed",
+            &Recording::default(),
+        )
         .unwrap();
 }
 
 #[test]
 fn private_clipboard_marker_can_be_registered() {
     assert!(clipboard_privacy_format().unwrap() >= 0xC000);
+}
+
+#[test]
+fn unreadable_clipboard_format_does_not_discard_readable_formats() {
+    let backups = snapshot_formats([1, 2, 3, 4], |format| match format {
+        2 => Err(anyhow!("unreadable clipboard format")),
+        3 => Ok(None),
+        _ => Ok(Some(format)),
+    });
+    assert_eq!(backups, [1, 4]);
 }

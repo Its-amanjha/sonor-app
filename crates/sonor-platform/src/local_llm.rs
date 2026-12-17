@@ -55,6 +55,7 @@ impl LlmCleaner for LocalLlmCleaner {
         let mut request = serde_json::to_vec(&Request {
             system: system_prompt,
             user: text,
+            max_tokens: cleanup_token_budget(text)?,
         })?;
         request.push(b'\n');
         if self.worker.is_none() {
@@ -82,6 +83,15 @@ impl LlmCleaner for LocalLlmCleaner {
 struct Request<'a> {
     system: &'a str,
     user: &'a str,
+    max_tokens: i32,
+}
+
+// Allow for punctuation, long words, and text that uses more UTF-8 bytes per word.
+// The worker checks the actual tokenized prompt against its context.
+fn cleanup_token_budget(text: &str) -> Result<i32> {
+    let words = text.split_whitespace().count();
+    let estimate = words.saturating_mul(2).max(text.len().div_ceil(3));
+    i32::try_from(estimate.saturating_add(32)).context("dictation exceeds cleanup token budget")
 }
 
 #[derive(Deserialize)]
@@ -209,6 +219,15 @@ mod tests {
         "#,
         ]);
         LocalLlmCleaner::from_command(command, Duration::from_secs(5))
+    }
+
+    #[test]
+    fn cleanup_budget_grows_with_dictation_length_and_accounts_for_unbroken_text() {
+        let short = cleanup_token_budget("Some dictated words").unwrap();
+        let long = cleanup_token_budget(&"word ".repeat(441)).unwrap();
+        assert!(short < 400);
+        assert!(long > 800);
+        assert!(cleanup_token_budget(&"漢".repeat(441)).unwrap() > 441);
     }
 
     #[test]

@@ -198,20 +198,25 @@ impl<'model> Generator<'model> {
 
         let mut sampler = LlamaSampler::greedy();
         let mut bytes = Vec::new();
-        for index in 0..max_tokens {
+        // The last allowed token still has to be decoded so we can check
+        // whether the next token ends the response.
+        for _ in 0..max_tokens {
             let token = sampler.sample(&self.context, batch.n_tokens() - 1);
             if self.model.is_eog_token(token) {
-                break;
+                return Ok(finish_text(&bytes));
             }
             sampler.accept(token);
             bytes.extend(token_bytes(self.model, token)?);
-            if index + 1 < max_tokens {
-                batch.clear();
-                batch.add(token, position as i32, &[0], true)?;
-                self.context.decode(&mut batch)?;
-                position += 1;
-            }
+            batch.clear();
+            batch.add(token, position as i32, &[0], true)?;
+            self.context.decode(&mut batch)?;
+            position += 1;
         }
+        let next = sampler.sample(&self.context, batch.n_tokens() - 1);
+        ensure!(
+            self.model.is_eog_token(next),
+            "cleanup reached max_tokens ({max_tokens}) before the end of the response"
+        );
         Ok(finish_text(&bytes))
     }
 }
@@ -251,6 +256,8 @@ fn finish_text(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    static MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn oversized_prompt_is_rejected_with_room_reserved_for_output() {
         assert_eq!(generation_budget(4095, 1, 4096).unwrap(), 1);
@@ -281,6 +288,9 @@ mod tests {
     #[test]
     #[ignore = "requires SONOR_TEST_LLM_MODEL"]
     fn model_rejects_oversized_request_and_reuses_context_for_valid_requests() {
+        let _guard = MODEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = std::env::var_os("SONOR_TEST_LLM_MODEL").unwrap();
         let backend = LlamaBackend::init().unwrap();
         let model =
@@ -307,7 +317,7 @@ mod tests {
             messages: Vec::new(),
             system: "Correct punctuation. Return only the corrected text.".into(),
             user,
-            max_tokens: 12,
+            max_tokens: 64,
         };
 
         let long = generator.generate(request("The rain stopped. ".repeat(2_000)));
@@ -322,5 +332,43 @@ mod tests {
             .generate(request("the train has left".into()))
             .unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    #[ignore = "requires SONOR_TEST_LLM_MODEL"]
+    fn long_dictation_keeps_its_final_word_or_returns_an_error() {
+        let _guard = MODEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::var_os("SONOR_TEST_LLM_MODEL").unwrap();
+        let backend = LlamaBackend::init().unwrap();
+        let model =
+            LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default()).unwrap();
+        let mut generator = Generator::new(&backend, &model).unwrap();
+        let mut user = (1..=45)
+            .map(|i| format!("On day {i} the team checked the inventory and updated the notes. "))
+            .collect::<String>();
+        user.push_str("The final word is quartzfinch.");
+        assert!(user.split_whitespace().count() > 400);
+        let request = |max_tokens| {
+            Request {
+            messages: Vec::new(),
+            system: "Copy every word of the dictation exactly, including its ending. Output only the dictation.".into(),
+            user: user.clone(),
+            max_tokens,
+        }
+        };
+
+        assert!(
+            generator.generate(request(1)).is_err(),
+            "one token cannot complete the dictation"
+        );
+        match generator.generate(request(default_max())) {
+            Ok(text) => assert!(
+                text.to_lowercase().contains("quartzfinch"),
+                "the final word was lost"
+            ),
+            Err(error) => assert!(error.to_string().contains("max_tokens")),
+        }
     }
 }

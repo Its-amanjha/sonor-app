@@ -1,0 +1,27 @@
+# Sonor private dictation set: 20 sentences for the user to record.
+# Format: id<TAB>kind<TAB>sentence  (comment lines start with #)
+# kind is one of: name, number, code, long, whisper, plain
+# Record each sentence once, 16 kHz mono WAV, into bench/private/<id>.wav.
+# Read the matching text aloud as written; the scorer normalizes both sides
+# (lowercase, no punctuation, numbers written one way), so the exact spelling
+# of punctuation does not matter.
+01	name	Send the invoice to Priya Raghunathan at Halcyon Labs.
+02	name	Book a table for four at Giovanni's on Thursday at seven thirty.
+03	number	The quarterly total came to 41,500 dollars after the 12 percent discount.
+04	number	Version 2.4.1 fixes issue 813 and cuts startup time to 180 milliseconds.
+05	code	Run cargo test on the sonor core crate and paste the last ten lines.
+06	code	Rename the branch to feature slash hotkey paste, then push it to origin.
+07	code	The API key lives in the Windows credential store, never in a JSON file.
+08	code	Open main dot rs in src tauri and comment out the tray icon block.
+09	code	Set CARGO_TARGET_DIR to the shared target folder before you build.
+10	code	Merge pull request 42 once the CI checks pass.
+11	number	The latency is under 200 milliseconds on my laptop.
+12	code	Send the report to anastasia dot kowalski at example dot com.
+13	name	Add a note for Dr. Mensah and copy Mei-Ling on the email.
+14	number	Remind me to call the dentist at 555 0142 before noon tomorrow.
+15	number	The meeting moved to 9:45 in the Alder room on the second floor.
+16	code	Add a comma after the word JSON and delete the period at the end.
+17	plain	Deploy the staging server, then check the logs for any warnings.
+18	number	I need twenty four copies of the contract signed by Friday.
+19	long	When the build finishes, please run the full benchmark, save the results to the bench results folder, and send me the median and the slowest five percent for every model we tested this week.
+20	whisper	Remember to water the plants before we leave.

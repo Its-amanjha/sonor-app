@@ -8,3 +8,19 @@ license.workspace = true
 [dependencies]
 sonor-core = { path = "../sonor-core" }
 anyhow = { workspace = true }
+[target.'cfg(windows)'.dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sonor-cleanup = { path = "../sonor-cleanup" }
+sonor-audio = { path = "../sonor-audio" }
+sonor-asr = { path = "../sonor-asr" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

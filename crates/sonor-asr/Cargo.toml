@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 whisper-rs = "0.16.0"
 anyhow = { workspace = true }
+sonor-core = { path = "../sonor-core" }

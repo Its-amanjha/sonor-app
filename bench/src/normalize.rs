@@ -4,175 +4,340 @@
 //! Rules, in order:
 //!
 //! 1. Lowercase everything.
-//! 2. Drop punctuation.
-//!    - An apostrophe between two letters is removed without a break, so
-//!      `don't` becomes `dont`.
-//!    - A comma between two digits is removed, so `1,000` becomes `1000`.
-//!    - A period between two digits becomes the word `point`, so `3.5`
-//!      becomes `3 point 5`.
-//!    - Any other punctuation is a word break, so `well-known` becomes
-//!      `well known` and `Ctrl+Alt` becomes `ctrl alt`.
-//! 3. Numbers are written one way: English number words become digits, so
-//!    `twenty one` becomes `21`, `three point five` becomes `3 point 5`, and
-//!    `nineteen eighty four` becomes `1984`.
-//! 4. Whitespace collapses to single spaces and is trimmed.
+//! 2. Punctuation is either dropped, turned into a word, or a word break:
+//!    - An apostrophe between two letters is removed (`don't` -> `dont`).
+//!    - A comma between two digits is removed (`1,000` -> `1000`).
+//!    - A period between two digits becomes `point` (`3.5` -> `3 point 5`).
+//!    - A period between letters becomes `dot` (`main.rs` -> `main dot rs`).
+//!    - `@` becomes `at`, `%` becomes `percent`, `/` becomes `slash`,
+//!      `&` becomes `and`; a currency sign in front of a number moves behind
+//!      it (`$41,500` -> `41500 dollars`).
+//!    - Any other punctuation is a word break (`well-known` -> `well known`).
+//! 3. A small table of spoken forms replaces abbreviations
+//!    (`mr` -> `mister`, `dr` -> `doctor`, and so on).
+//! 4. Number words become digits (`twenty one` -> `21`,
+//!    `one hundred and five` -> `105`, `nineteen eighty four` -> `1984`), but
+//!    words that are separate numbers stay separate (`seven thirty` ->
+//!    `7 30` so it matches `7:30`, and `one two three` -> `1 2 3`).
+//! 5. Whitespace collapses to single spaces and is trimmed.
 
 /// Normalize text before word error rate comparison.
 pub fn normalize(text: &str) -> String {
-    let cleaned = strip_punctuation(text);
-    let tokens: Vec<String> = cleaned.split_whitespace().map(str::to_string).collect();
+    let tokens = tokenize(text);
+    let tokens = expand_abbreviations(tokens);
     normalize_numbers(&tokens).join(" ")
 }
 
-/// Step 1 and 2: punctuation handling and lowercasing.
-fn strip_punctuation(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len() + 8);
+fn currency_word(c: char) -> Option<&'static str> {
+    match c {
+        '$' => Some("dollars"),
+        '\u{a3}' => Some("pounds"), // £
+        '\u{20ac}' => Some("euros"), // €
+        _ => None,
+    }
+}
 
-    for (i, &c) in chars.iter().enumerate() {
+/// Step 1 and 2: lowercase, punctuation, symbols and word breaks.
+fn tokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
         let prev = if i > 0 { Some(chars[i - 1]) } else { None };
         let next = chars.get(i + 1).copied();
 
         if c.is_alphanumeric() {
             for lower in c.to_lowercase() {
-                out.push(lower);
+                cur.push(lower);
             }
+            i += 1;
             continue;
         }
 
-        let between_letters = matches!(prev, Some(p) if p.is_alphanumeric())
+        // Currency sign in front of a number: "$41,500" -> "41500 dollars".
+        if let Some(unit) = currency_word(c) {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j].is_ascii_digit() {
+                flush(&mut tokens, &mut cur);
+                let after = read_number(&chars, j, &mut tokens);
+                tokens.push(unit.to_string());
+                i = after;
+                continue;
+            }
+            flush(&mut tokens, &mut cur);
+            i += 1;
+            continue;
+        }
+
+        let between_alnum = matches!(prev, Some(p) if p.is_alphanumeric())
             && matches!(next, Some(n) if n.is_alphanumeric());
-        let between_digits =
-            matches!(prev, Some(p) if p.is_ascii_digit()) && matches!(next, Some(n) if n.is_ascii_digit());
+        let between_digits = matches!(prev, Some(p) if p.is_ascii_digit())
+            && matches!(next, Some(n) if n.is_ascii_digit());
 
-        // Contraction / possessive apostrophe: join, do not break the word.
-        if (c == '\'' || c == '\u{2019}') && between_letters {
-            continue;
-        }
-        // Thousands separator: "1,000" -> "1000".
-        if c == ',' && between_digits {
-            continue;
-        }
-        // Decimal point: "3.5" -> "3 point 5".
-        if c == '.' && between_digits {
-            out.push_str(" point ");
-            continue;
+        match c {
+            // Contraction / possessive: join, do not break the word.
+            '\'' | '\u{2019}' if between_alnum => {}
+
+            // Thousands separator: join the digits.
+            ',' if between_digits => {}
+
+            // Decimal point: 3.5 -> "3 point 5".
+            '.' if between_digits => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("point".to_string());
+            }
+
+            // Name separator: main.rs -> "main dot rs".
+            '.' if between_alnum => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("dot".to_string());
+            }
+
+            '@' if between_alnum => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("at".to_string());
+            }
+
+            '@' => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("at".to_string());
+            }
+
+            '%' => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("percent".to_string());
+            }
+
+            '&' => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("and".to_string());
+            }
+
+            '/' => {
+                flush(&mut tokens, &mut cur);
+                tokens.push("slash".to_string());
+            }
+
+            // Everything else is a word break.
+            _ => flush(&mut tokens, &mut cur),
         }
 
-        out.push(' ');
+        i += 1;
     }
 
-    out
+    flush(&mut tokens, &mut cur);
+    tokens
 }
 
-/// Number words this normalizer understands.
-fn small_value(word: &str) -> Option<u64> {
-    let value = match word {
-        "zero" => 0,
-        "one" => 1,
-        "two" => 2,
-        "three" => 3,
-        "four" => 4,
-        "five" => 5,
-        "six" => 6,
-        "seven" => 7,
-        "eight" => 8,
-        "nine" => 9,
-        "ten" => 10,
-        "eleven" => 11,
-        "twelve" => 12,
-        "thirteen" => 13,
-        "fourteen" => 14,
-        "fifteen" => 15,
-        "sixteen" => 16,
-        "seventeen" => 17,
-        "eighteen" => 18,
-        "nineteen" => 19,
-        "twenty" => 20,
-        "thirty" => 30,
-        "forty" => 40,
-        "fifty" => 50,
-        "sixty" => 60,
-        "seventy" => 70,
-        "eighty" => 80,
-        "ninety" => 90,
-        _ => return None,
-    };
-    Some(value)
+fn flush(tokens: &mut Vec<String>, cur: &mut String) {
+    if !cur.is_empty() {
+        tokens.push(std::mem::take(cur));
+    }
 }
 
-fn scale_value(word: &str) -> Option<u64> {
-    let value = match word {
-        "hundred" => 100,
-        "thousand" => 1_000,
-        "million" => 1_000_000,
+/// Read a number that starts at `start` (a digit): digits, comma thousands
+/// separators and a decimal point. Returns the index after the number.
+fn read_number(chars: &[char], start: usize, tokens: &mut Vec<String>) -> usize {
+    let mut j = start;
+    let mut cur = String::new();
+
+    while j < chars.len() {
+        let c = chars[j];
+        if c.is_ascii_digit() {
+            cur.push(c);
+            j += 1;
+        } else if c == ','
+            && j > start
+            && chars[j - 1].is_ascii_digit()
+            && matches!(chars.get(j + 1), Some(n) if n.is_ascii_digit())
+        {
+            j += 1; // thousands separator
+        } else if c == '.'
+            && !cur.is_empty()
+            && matches!(chars.get(j + 1), Some(n) if n.is_ascii_digit())
+        {
+            tokens.push(std::mem::take(&mut cur));
+            tokens.push("point".to_string());
+            j += 1;
+        } else {
+            break;
+        }
+    }
+
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    j
+}
+
+/// Step 3: spoken forms of common abbreviations.
+fn expand_abbreviations(tokens: Vec<String>) -> Vec<String> {
+    tokens
+        .into_iter()
+        .map(|t| {
+            let replacement = match t.as_str() {
+                "mr" => "mister",
+                "mrs" => "missus",
+                "ms" => "miss",
+                "dr" => "doctor",
+                "jr" => "junior",
+                "sr" => "senior",
+                "vs" => "versus",
+                "etc" => "etcetera",
+                _ => return t,
+            };
+            replacement.to_string()
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// zero .. nine
+    Unit,
+    /// ten .. nineteen
+    Teen,
+    /// twenty .. ninety (multiples of ten)
+    Tens,
+    /// hundred, thousand, million
+    Scale,
+}
+
+/// A number word and its value.
+fn number_word(word: &str) -> Option<(Kind, u64)> {
+    let (kind, value) = match word {
+        "zero" => (Kind::Unit, 0),
+        "one" => (Kind::Unit, 1),
+        "two" => (Kind::Unit, 2),
+        "three" => (Kind::Unit, 3),
+        "four" => (Kind::Unit, 4),
+        "five" => (Kind::Unit, 5),
+        "six" => (Kind::Unit, 6),
+        "seven" => (Kind::Unit, 7),
+        "eight" => (Kind::Unit, 8),
+        "nine" => (Kind::Unit, 9),
+        "ten" => (Kind::Teen, 10),
+        "eleven" => (Kind::Teen, 11),
+        "twelve" => (Kind::Teen, 12),
+        "thirteen" => (Kind::Teen, 13),
+        "fourteen" => (Kind::Teen, 14),
+        "fifteen" => (Kind::Teen, 15),
+        "sixteen" => (Kind::Teen, 16),
+        "seventeen" => (Kind::Teen, 17),
+        "eighteen" => (Kind::Teen, 18),
+        "nineteen" => (Kind::Teen, 19),
+        "twenty" => (Kind::Tens, 20),
+        "thirty" => (Kind::Tens, 30),
+        "forty" => (Kind::Tens, 40),
+        "fifty" => (Kind::Tens, 50),
+        "sixty" => (Kind::Tens, 60),
+        "seventy" => (Kind::Tens, 70),
+        "eighty" => (Kind::Tens, 80),
+        "ninety" => (Kind::Tens, 90),
+        "hundred" => (Kind::Scale, 100),
+        "thousand" => (Kind::Scale, 1_000),
+        "million" => (Kind::Scale, 1_000_000),
         _ => return None,
     };
-    Some(value)
+    Some((kind, value))
 }
 
 fn is_number_word(word: &str) -> bool {
-    small_value(word).is_some() || scale_value(word).is_some()
+    number_word(word).is_some()
 }
 
-/// Parse a run of number words into a value.
+/// Parse one run of number words into one or more numbers.
 ///
-/// Returns `None` when the run cannot be read as one number (then the words
-/// are left alone).
-fn parse_number_words(words: &[&str]) -> Option<u64> {
-    if words.is_empty() {
+/// Only grammatically joined words form one number (`twenty one` -> 21,
+/// `one hundred five` -> 105, `nineteen eighty four` -> 1984). Separate
+/// spoken numbers stay separate (`seven thirty` -> 7, 30; `one two three` ->
+/// 1, 2, 3), so they line up with `7:30` and `1 2 3`.
+fn parse_run(run: &[&str]) -> Option<Vec<u64>> {
+    if run.is_empty() {
         return None;
     }
 
-    // Year style: two two-digit groups, e.g. "nineteen eighty four" -> 1984.
-    if (2..=3).contains(&words.len()) {
-        let first = small_value(words[0])?;
-        if (10..=19).contains(&first) {
-            let second = small_value(words[1])?;
-            if (20..=90).contains(&second) && second % 10 == 0 {
-                let value = if words.len() == 3 {
-                    let third = small_value(words[2])?;
-                    if !(1..=9).contains(&third) {
-                        return None;
-                    }
-                    first * 100 + second + third
-                } else {
-                    first * 100 + second
-                };
-                return Some(value);
-            }
-        }
-    }
-
+    let mut out: Vec<u64> = Vec::new();
     let mut total: u64 = 0;
     let mut current: u64 = 0;
-    let mut any = false;
+    let mut has_current = false;
+    let mut prev: Option<Kind> = None;
 
-    for &word in words {
-        if let Some(value) = small_value(word) {
-            current += value;
-            any = true;
-        } else if let Some(scale) = scale_value(word) {
-            any = true;
-            if scale == 100 {
-                current = current.max(1) * 100;
-            } else {
-                total += current.max(1) * scale;
-                current = 0;
+    for &word in run {
+        let (kind, value) = number_word(word)?;
+
+        match kind {
+            Kind::Scale => {
+                // A scale word multiplies what is pending ("one hundred"),
+                // or stands for one of itself ("hundred").
+                let base = if has_current { current } else { 1 };
+                if value == 100 {
+                    current = base * 100;
+                    has_current = true;
+                } else {
+                    total += base * value;
+                    current = 0;
+                    has_current = false;
+                }
             }
-        } else {
-            return None;
+            Kind::Tens => match prev {
+                // Year style: "nineteen eighty (four)" -> 1980 (1984).
+                Some(Kind::Teen) if has_current => {
+                    current = current * 100 + value;
+                }
+                // Continues a scaled number: "two thousand twenty" -> 2020.
+                Some(Kind::Scale) if has_current || total > 0 => {
+                    current += value;
+                    has_current = true;
+                }
+                // Otherwise this is a separate number: "seven thirty" -> 7, 30.
+                _ => {
+                    if has_current {
+                        out.push(total + current);
+                        total = 0;
+                    }
+                    current = value;
+                    has_current = true;
+                }
+            },
+            Kind::Unit | Kind::Teen => match prev {
+                // "twenty one" -> 21, "one hundred five" -> 105.
+                Some(Kind::Tens) | Some(Kind::Scale) if has_current => {
+                    current += value;
+                }
+                // Otherwise a separate number: "one two three" -> 1, 2, 3.
+                _ => {
+                    if has_current {
+                        out.push(total + current);
+                        total = 0;
+                    }
+                    current = value;
+                    has_current = true;
+                }
+            },
         }
+
+        prev = Some(kind);
     }
 
-    if any {
-        Some(total + current)
-    } else {
+    if has_current || total > 0 {
+        out.push(total + current);
+    }
+
+    if out.is_empty() {
         None
+    } else {
+        Some(out)
     }
 }
 
-/// Step 3: replace runs of number words with their digits.
+/// Step 4: replace runs of number words with digits.
 fn normalize_numbers(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -203,8 +368,8 @@ fn normalize_numbers(tokens: &[String]) -> Vec<String> {
             }
         }
 
-        match parse_number_words(&run) {
-            Some(value) => out.push(value.to_string()),
+        match parse_run(&run) {
+            Some(values) => out.extend(values.iter().map(|v| v.to_string())),
             None => out.extend(run.iter().map(|w| (*w).to_string())),
         }
         i = j;
@@ -233,13 +398,23 @@ mod tests {
     fn hyphens_and_symbols_split_words() {
         assert_eq!(normalize("Well-known fact"), "well known fact");
         assert_eq!(normalize("Hold Ctrl+Alt"), "hold ctrl alt");
-        assert_eq!(normalize("50% off"), "50 off");
+        assert_eq!(normalize("50% off"), "50 percent off");
+        assert_eq!(normalize("rock & roll"), "rock and roll");
     }
 
     #[test]
     fn thousands_separator_is_removed() {
         assert_eq!(normalize("It costs 1,000 dollars."), "it costs 1000 dollars");
         assert_eq!(normalize("41,500"), "41500");
+    }
+
+    #[test]
+    fn currency_moves_behind_the_number() {
+        assert_eq!(normalize("$41,500"), "41500 dollars");
+        assert_eq!(normalize("41,500 dollars"), "41500 dollars");
+        assert_eq!(normalize("12 percent"), normalize("12%"));
+        assert_eq!(normalize("$5"), "5 dollars");
+        assert_eq!(normalize("\u{20ac}10"), "10 euros");
     }
 
     #[test]
@@ -260,6 +435,44 @@ mod tests {
     }
 
     #[test]
+    fn separate_numbers_stay_separate() {
+        // "seven thirty" is 7:30, not 37.
+        assert_eq!(normalize("at seven thirty"), "at 7 30");
+        assert_eq!(normalize("at 7:30"), "at 7 30");
+        // "one two three" is a list of digits, not 6.
+        assert_eq!(normalize("one two three"), "1 2 3");
+        assert_eq!(normalize("1 2 3"), "1 2 3");
+        // But a real compound number still joins.
+        assert_eq!(normalize("twenty one"), "21");
+        assert_eq!(normalize("nine forty five"), "9 45");
+        assert_eq!(normalize("at 9:45"), "at 9 45");
+    }
+
+    #[test]
+    fn abbreviations_match_spoken_forms() {
+        assert_eq!(normalize("Mr. Smith"), normalize("mister smith"));
+        assert_eq!(normalize("Dr. Mensah"), normalize("Doctor Mensah"));
+        assert_eq!(normalize("Mrs. Jones"), normalize("missus jones"));
+        assert_eq!(normalize("Ms. Lee"), normalize("miss lee"));
+        assert_eq!(normalize("Mr. Smith"), "mister smith");
+    }
+
+    #[test]
+    fn names_and_emails_match_spoken_forms() {
+        assert_eq!(normalize("main.rs"), normalize("main dot rs"));
+        assert_eq!(normalize("main.rs"), "main dot rs");
+        assert_eq!(
+            normalize("anastasia.kowalski@example.com"),
+            normalize("anastasia dot kowalski at example dot com")
+        );
+        assert_eq!(
+            normalize("feature/hotkey-paste"),
+            normalize("feature slash hotkey paste")
+        );
+        assert_eq!(normalize("Open main.rs now."), "open main dot rs now");
+    }
+
+    #[test]
     fn version_strings_are_consistent_on_both_sides() {
         assert_eq!(normalize("v2.4.1"), "v2 point 4 point 1");
         assert_eq!(normalize("fixes issue 813"), "fixes issue 813");
@@ -270,20 +483,5 @@ mod tests {
         assert_eq!(normalize("  lots   of\nspace  "), "lots of space");
         assert_eq!(normalize(""), "");
         assert_eq!(normalize("   "), "");
-    }
-
-    #[test]
-    fn file_names_and_email_shapes_are_stable() {
-        // A period only becomes "point" between two digits; in a file name or
-        // an email address it is a word break.
-        assert_eq!(normalize("Open main.rs now."), "open main rs now");
-        assert_eq!(
-            normalize("anastasia.kowalski@example.com"),
-            "anastasia kowalski example com"
-        );
-        assert_eq!(
-            normalize("Open main dot rs now."),
-            "open main dot rs now"
-        );
     }
 }

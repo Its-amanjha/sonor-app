@@ -94,3 +94,79 @@ fn dictation_sentences_file_has_twenty_rows() {
     assert!(kinds.iter().any(|k| *k == "number"), "at least one number sentence");
     assert!(kinds.iter().any(|k| *k == "code"), "at least one code-term sentence");
 }
+
+#[test]
+fn same_speech_scores_zero_for_every_required_pair() {
+    let pairs = [
+        ("at seven thirty", "at 7:30"),
+        ("one two three", "1 2 3"),
+        ("12 percent", "12%"),
+        ("41,500 dollars", "$41,500"),
+        ("mister smith", "Mr. Smith"),
+        ("Dr. Mensah", "Doctor Mensah"),
+        ("main dot rs", "main.rs"),
+        (
+            "anastasia dot kowalski at example dot com",
+            "anastasia.kowalski@example.com",
+        ),
+        ("feature slash hotkey paste", "feature/hotkey-paste"),
+    ];
+
+    for (spoken, written) in pairs {
+        let score = word_error_rate(spoken, written);
+        assert_eq!(
+            score.counts.errors(),
+            0,
+            "{spoken:?} vs {written:?} -> {} vs {} ({score:?})",
+            normalize(spoken),
+            normalize(written)
+        );
+    }
+}
+
+#[test]
+fn dictation_sentences_match_written_model_output() {
+    // The reference sentences are written the way a person would dictate them;
+    // a model may output the written form instead. Both must score 0 errors.
+    let pairs = [
+        (
+            "Send the report to anastasia dot kowalski at example dot com.",
+            "Send the report to anastasia.kowalski@example.com.",
+        ),
+        (
+            "Open main dot rs in src tauri and comment out the tray icon block.",
+            "Open main.rs in src-tauri and comment out the tray icon block.",
+        ),
+        (
+            "I need twenty four copies of the contract signed by Friday.",
+            "I need 24 copies of the contract signed by Friday.",
+        ),
+        (
+            "The quarterly total came to 41,500 dollars after the 12 percent discount.",
+            "The quarterly total came to $41,500 after the 12% discount.",
+        ),
+        (
+            "The meeting moved to 9:45 in the Alder room on the second floor.",
+            "The meeting moved to nine forty five in the Alder room on the second floor.",
+        ),
+        (
+            "Add a note for Dr. Mensah and copy Mei-Ling on the email.",
+            "Add a note for Doctor Mensah and copy Mei-Ling on the email.",
+        ),
+        (
+            "Book a table for four at Giovanni's on Thursday at seven thirty.",
+            "Book a table for four at Giovanni's on Thursday at 7:30.",
+        ),
+    ];
+
+    for (reference, hypothesis) in pairs {
+        let score = word_error_rate(reference, hypothesis);
+        assert_eq!(
+            score.counts.errors(),
+            0,
+            "{reference:?} vs {hypothesis:?} -> {} vs {} ({score:?})",
+            normalize(reference),
+            normalize(hypothesis)
+        );
+    }
+}

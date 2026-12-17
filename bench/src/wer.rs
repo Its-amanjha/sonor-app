@@ -152,9 +152,30 @@ pub fn corpus_word_error_rate(pairs: &[(&str, &str)]) -> CorpusWer {
     }
 }
 
+/// Compare a hypothesis against several accepted spellings of the same
+/// sentence. Alternatives are separated by `||`; the closest one scores.
+/// A single spelling without `||` behaves like [`word_error_rate`].
+pub fn word_error_rate_alternatives(reference_alternatives: &str, hypothesis: &str) -> Wer {
+    let mut best: Option<Wer> = None;
+
+    for alternative in reference_alternatives.split("||") {
+        let alternative = alternative.trim();
+        if alternative.is_empty() {
+            continue;
+        }
+        let score = word_error_rate(alternative, hypothesis);
+        best = match best {
+            Some(current) if current.wer <= score.wer => Some(current),
+            _ => Some(score),
+        };
+    }
+
+    best.unwrap_or_else(|| word_error_rate("", hypothesis))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{corpus_word_error_rate, word_error_rate, WerCounts};
+    use super::{corpus_word_error_rate, word_error_rate, word_error_rate_alternatives, WerCounts};
 
     fn approx(actual: f64, expected: f64) {
         assert!(
@@ -262,9 +283,9 @@ mod tests {
     #[test]
     fn corpus_sums_counts_before_dividing() {
         let corpus = corpus_word_error_rate(&[
-            ("the cat sat", "the cat sat"),       // 0 errors / 3 words
-            ("one two three four", "one two"),    // 2 deletions / 4 words
-            ("hello world", "hello there world"), // 1 insertion / 2 words
+            ("the cat sat", "the cat sat"),           // 0 errors / 3 words
+            ("alpha beta gamma delta", "alpha beta"), // 2 deletions / 4 words
+            ("hello world", "hello there world"),     // 1 insertion / 2 words
         ]);
         assert_eq!(corpus.utterances, 3);
         assert_eq!(corpus.reference_words, 9);
@@ -272,6 +293,24 @@ mod tests {
         assert_eq!(corpus.counts.insertions, 1);
         assert_eq!(corpus.counts.substitutions, 0);
         approx(corpus.wer, 3.0 / 9.0);
+    }
+
+    #[test]
+    fn alternatives_take_the_closest_spelling() {
+        // A sentence with two accepted spellings: the closer one wins.
+        let reference = "feature slash hotkey paste || feature/hotkey-paste";
+        let score = word_error_rate_alternatives(reference, "feature/hotkey-paste");
+        assert_eq!(score.counts.errors(), 0);
+        approx(score.wer, 0.0);
+
+        // With only the spoken spelling accepted, the written one still
+        // matches once normalized.
+        let score = word_error_rate_alternatives("feature slash hotkey paste", "feature/hotkey-paste");
+        assert_eq!(score.counts.errors(), 0);
+
+        // A wrong word is still an error for every alternative.
+        let score = word_error_rate_alternatives("main.rs || the main file", "minor s");
+        assert!(score.counts.errors() > 0);
     }
 
     #[test]

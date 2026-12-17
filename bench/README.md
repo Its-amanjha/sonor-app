@@ -2,12 +2,16 @@
 
 Benchmark tool and scoring code for Sonor (`plans/06-pi-inf.md`).
 
-**Status: NOT COMPILED.** Round 1 has no Rust, CMake or C++ tools on the PC, so
-nothing in this folder has been built or run yet. Once the tools exist:
+Status (round 2): the scoring code and `bench quick` compile and their tests
+pass. Build with the shared target folder (the tool links Whisper):
 
 ```
-CARGO_TARGET_DIR="F:\Sonar app\target" cargo test -p sonor-bench
+CARGO_TARGET_DIR="F:\Sonar app\target" cargo test -p sonor-bench -j 2
+CARGO_TARGET_DIR="F:\Sonar app\target" cargo build -p sonor-bench -j 2 --release
 ```
+
+Use the **release** binary (`target/release/bench.exe`) for timings; the debug
+build runs whisper.cpp unoptimized and is several times slower.
 
 ## What is here
 
@@ -21,7 +25,9 @@ bench/
     lib.rs                 re-exports normalize + word error rate
     normalize.rs           the one normalization function + unit tests
     wer.rs                 word error rate + unit tests
-    main.rs                entry point stub (`quick`/`full` modes not built yet)
+    wav.rs                 16 kHz mono WAV reader (no external crates) + tests
+    quick.rs               `bench quick`: speech time and accuracy + tests
+    main.rs                command line: `quick` (built), `full` (not built yet)
   tests/
     wer_api.rs             public API tests + the 20-sentence file check
   scripts/
@@ -35,17 +41,63 @@ Every reference transcript and every model hypothesis goes through the same
 function before words are compared:
 
 1. lowercase;
-2. punctuation dropped — apostrophes join (`don't` → `dont`), comma between
-   digits joins (`1,000` → `1000`), period between digits becomes `point`
-   (`3.5` → `3 point 5`), anything else is a word break (`well-known` →
-   `well known`);
-3. number words become digits (`twenty one` → `21`, `three point five` →
-   `3 point 5`, `nineteen eighty four` → `1984`);
-4. whitespace collapsed.
+2. punctuation is dropped, turned into a word, or a word break:
+   - apostrophes join (`don't` → `dont`), comma between digits joins
+     (`1,000` → `1000`), period between digits becomes `point`
+     (`3.5` → `3 point 5`), period between letters becomes `dot`
+     (`main.rs` → `main dot rs`);
+   - `@` → `at`, `%` → `percent`, `/` → `slash`, `&` → `and`, and a currency
+     sign in front of a number moves behind it (`$41,500` → `41500 dollars`);
+   - anything else is a word break (`well-known` → `well known`,
+     `9:45` → `9 45`);
+3. abbreviations take their spoken form (`Mr.` → `mister`, `Dr.` → `doctor`,
+   `Mrs.` → `missus`, `Ms.` → `miss`, ...);
+4. number words become digits (`twenty one` → `21`, `one hundred and five` →
+   `105`, `nineteen eighty four` → `1984`), but separate spoken numbers stay
+   separate (`seven thirty` → `7 30` so it matches `7:30`; `one two three` →
+   `1 2 3`);
+5. whitespace collapsed.
+
+These pairs all score 0 errors and are asserted in `tests/wer_api.rs`:
+`at seven thirty` / `at 7:30`, `one two three` / `1 2 3`, `12 percent` / `12%`,
+`41,500 dollars` / `$41,500`, `mister smith` / `Mr. Smith`,
+`Dr. Mensah` / `Doctor Mensah`, `main dot rs` / `main.rs`, the spoken email and
+`anastasia.kowalski@example.com`, `feature slash hotkey paste` /
+`feature/hotkey-paste`.
+
+A reference may list several accepted spellings, separated by `||`
+(`word_error_rate_alternatives`); the closest one scores.
 
 WER is the Levenshtein alignment of `(substitutions + deletions + insertions) /
 reference words`. Per-utterance counts are in `Wer`; a whole set is scored by
-summing counts first (`corpus_word_error_rate`), which is how WER is reported.
+summing counts first, which is how WER is reported.
+
+## `bench quick`
+
+```
+target/release/bench.exe quick [--model PATH] [--clips MANIFEST] [--limit N] [--results-dir DIR]
+```
+
+- Default model: `F:\Sonar app\models\ggml-base.en.bin` (override with
+  `--model` or `$SONOR_MODEL`).
+- Default manifest: `bench/data/librispeech/test-clean-50.tsv` if present,
+  else `bench/private/sentences.tsv`.
+- Runs the model through `sonor-asr`'s `WhisperEngine`, i.e. the app's real
+  settings (greedy, `best_of = 1`, `no_context`, single segment).
+- Clips are 16 kHz mono WAV. FLAC decoding is not supported yet (needs a
+  FLAC decoder crate, pending approval) — the LibriSpeech `.flac` clips will
+  be skipped with a message until then.
+- Prints a table (audio seconds, transcribe seconds, real-time factor, errors,
+  WER), the median / p95 / slowest-5%-mean time, the cold-start run (not
+  counted), and writes `bench/results/<date>-<commit>.json`.
+- Transcripts are never printed or saved.
+
+Manifest format: `id <TAB> kind-or-path <TAB> reference text`.
+- Private row: `id <TAB> name|number|code|long|whisper|plain <TAB> sentence`,
+  audio at `<manifest dir>/<id>.wav`.
+- Public row: `id <TAB> relative/path.flac <TAB> transcript`,
+  audio at `<manifest dir>/<relative path>`.
+- Reference text may hold alternatives separated by `||`.
 
 ## Downloading the public clips
 
@@ -68,8 +120,11 @@ folder.
 
 ## Not built yet (rest of the plan)
 
-- `bench quick` and `bench full`, JSON results under `bench/results/`, the
-  printed table, `BENCH-RUNNING` handling.
-- Baseline numbers, the model comparison itself and `bench/REPORT.md`.
-- Model downloads (see `MODELS.md`) and confirming each Rust library builds on
-  Windows before any timing.
+- `bench full`, other models (parakeet-rs is approved for `bench/` only and is
+  not wired in yet), thread-count sweep (2/4/6/8), idle memory/CPU, start time
+  and installed size.
+- 5 / 15 / 30 s speech-time clips (concatenated or recorded) — `quick`
+  currently times whatever clips are in the manifest.
+- Baseline numbers, the model comparison and `bench/REPORT.md`.
+- FLAC clip support for the LibriSpeech set.
+- Model downloads (see `MODELS.md`).

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+name = "sonor_bench"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bench"
 path = "src/main.rs"
@@ -14,3 +18,6 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sonor-asr = { path = "../crates/sonor-asr" }
+whisper-rs = "0.16.0"
+claxon = "0.4.3"

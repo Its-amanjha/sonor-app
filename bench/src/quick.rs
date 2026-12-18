@@ -486,6 +486,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::{civil_from_days, median, nearest_rank, slowest_mean};
 
+    // Release builds are allowed, so this check exists only in debug builds.
+    #[cfg(debug_assertions)]
     #[test]
     fn debug_builds_are_refused_before_touching_the_model() {
         // `cargo test` builds in debug, so quick mode must refuse here without

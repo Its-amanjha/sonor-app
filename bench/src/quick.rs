@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 use sonor_asr::WhisperEngine;
 
-use crate::wav::read_wav_mono_16k;
+use crate::wav::read_audio_mono_16k;
 use crate::wer::{word_error_rate_alternatives, WerCounts};
 
 pub struct QuickArgs {
@@ -124,7 +124,20 @@ fn load_manifest(path: &Path) -> Result<Vec<Clip>> {
     Ok(clips)
 }
 
+/// True when this binary was built with optimisations (`--release`).
+fn is_release_build() -> bool {
+    !cfg!(debug_assertions)
+}
+
 pub fn run_quick(args: &QuickArgs) -> Result<()> {
+    // Timings from a debug build are meaningless (whisper.cpp runs
+    // unoptimised), so quick mode refuses to run or save results from one.
+    if !is_release_build() {
+        bail!(
+            "bench quick refuses to run in a debug build (timings would be meaningless and must not be saved). Build with: cargo build -p sonor-bench --release"
+        );
+    }
+
     if !args.model.is_file() {
         bail!(
             "model file not found: {} (pass --model <path>)",
@@ -155,18 +168,7 @@ pub fn run_quick(args: &QuickArgs) -> Result<()> {
             skipped.push(format!("{}: audio not found", clip.id));
             continue;
         }
-        if clip
-            .audio
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("flac"))
-            == Some(true)
-        {
-            skipped.push(format!("{}: flac not supported yet (needs a decoder)", clip.id));
-            continue;
-        }
-        let bytes = fs::read(&clip.audio)
-            .with_context(|| format!("read audio {}", clip.audio.display()))?;
-        match read_wav_mono_16k(&bytes) {
+        match read_audio_mono_16k(&clip.audio) {
             Ok(pcm) if !pcm.is_empty() => ready.push((clip, pcm)),
             Ok(_) => skipped.push(format!("{}: empty audio", clip.id)),
             Err(e) => skipped.push(format!("{}: {e}", clip.id)),
@@ -483,6 +485,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::{civil_from_days, median, nearest_rank, slowest_mean};
+
+    #[test]
+    fn debug_builds_are_refused_before_touching_the_model() {
+        // `cargo test` builds in debug, so quick mode must refuse here without
+        // needing a model file.
+        let args = super::QuickArgs {
+            model: std::path::PathBuf::from("does-not-exist.bin"),
+            clips: None,
+            limit: None,
+            results_dir: std::path::PathBuf::from("unused-results"),
+        };
+        let err = super::run_quick(&args).unwrap_err().to_string();
+        assert!(err.contains("debug build"), "message: {err}");
+        assert!(err.contains("--release"), "message: {err}");
+        assert!(!args.results_dir.exists(), "no results folder may be created");
+    }
 
     #[test]
     fn statistics_are_right_on_a_small_set() {

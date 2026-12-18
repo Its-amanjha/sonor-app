@@ -11,21 +11,28 @@
 //!    - A period between letters becomes `dot` (`main.rs` -> `main dot rs`).
 //!    - `@` becomes `at`, `%` becomes `percent`, `/` becomes `slash`,
 //!      `&` becomes `and`; a currency sign in front of a number moves behind
-//!      it (`$41,500` -> `41500 dollars`).
-//!    - Any other punctuation is a word break (`well-known` -> `well known`).
-//! 3. A small table of spoken forms replaces abbreviations
-//!    (`mr` -> `mister`, `dr` -> `doctor`, and so on).
-//! 4. Number words become digits (`twenty one` -> `21`,
-//!    `one hundred and five` -> `105`, `nineteen eighty four` -> `1984`), but
-//!    words that are separate numbers stay separate (`seven thirty` ->
-//!    `7 30` so it matches `7:30`, and `one two three` -> `1 2 3`).
-//! 5. Whitespace collapses to single spaces and is trimmed.
+//!      it (`$41,500` -> `41500 dollars`, `$5 million` -> `5000000 dollars`).
+//!    - Any other punctuation is a word break (`well-known` -> `well known`,
+//!      `9:45` -> `9 45`).
+//! 3. A small table replaces spoken forms and abbreviations
+//!    (`mr` -> `mister`, `dr` -> `doctor`, `ok` -> `okay`, `e mail` -> `email`).
+//! 4. Ordinal suffixes are dropped (`21st` -> `21`), and ordinal words after a
+//!    tens or scale word become numbers (`twenty first` -> `21`).
+//! 5. Number words become digits (`twenty one` -> `21`,
+//!    `one hundred and five` -> `105`, `ten million` -> `10000000`), but words
+//!    that are separate numbers stay separate (`seven thirty` -> `7 30` so it
+//!    matches `7:30`, and `one two three` -> `1 2 3`). Two-digit groups in a
+//!    row join into a year (`twenty twenty six` -> `2026`).
+//! 6. Whitespace collapses to single spaces and is trimmed.
 
 /// Normalize text before word error rate comparison.
 pub fn normalize(text: &str) -> String {
     let tokens = tokenize(text);
     let tokens = expand_abbreviations(tokens);
-    normalize_numbers(&tokens).join(" ")
+    let tokens = join_split_words(tokens);
+    let tokens = remove_ordinal_suffixes(tokens);
+    let tokens = normalize_numbers(&tokens);
+    tokens.join(" ")
 }
 
 fn currency_word(c: char) -> Option<&'static str> {
@@ -57,7 +64,8 @@ fn tokenize(text: &str) -> Vec<String> {
             continue;
         }
 
-        // Currency sign in front of a number: "$41,500" -> "41500 dollars".
+        // Currency sign in front of a number: "$41,500" -> "41500 dollars",
+        // "$5 million" -> "5 million dollars".
         if let Some(unit) = currency_word(c) {
             let mut j = i + 1;
             while j < chars.len() && chars[j].is_whitespace() {
@@ -66,8 +74,15 @@ fn tokenize(text: &str) -> Vec<String> {
             if j < chars.len() && chars[j].is_ascii_digit() {
                 flush(&mut tokens, &mut cur);
                 let after = read_number(&chars, j, &mut tokens);
-                tokens.push(unit.to_string());
-                i = after;
+                let (word, word_end) = read_word(&chars, after);
+                if is_scale_word(&word) {
+                    tokens.push(word);
+                    tokens.push(unit.to_string());
+                    i = word_end;
+                } else {
+                    tokens.push(unit.to_string());
+                    i = after;
+                }
                 continue;
             }
             flush(&mut tokens, &mut cur);
@@ -97,11 +112,6 @@ fn tokenize(text: &str) -> Vec<String> {
             '.' if between_alnum => {
                 flush(&mut tokens, &mut cur);
                 tokens.push("dot".to_string());
-            }
-
-            '@' if between_alnum => {
-                flush(&mut tokens, &mut cur);
-                tokens.push("at".to_string());
             }
 
             '@' => {
@@ -176,6 +186,23 @@ fn read_number(chars: &[char], start: usize, tokens: &mut Vec<String>) -> usize 
     j
 }
 
+/// Read the word that starts after `start` (skipping spaces). Returns the
+/// lowercased word and the index just after it.
+fn read_word(chars: &[char], start: usize) -> (String, usize) {
+    let mut j = start;
+    while j < chars.len() && chars[j].is_whitespace() {
+        j += 1;
+    }
+    let mut word = String::new();
+    while j < chars.len() && chars[j].is_alphanumeric() {
+        for lower in chars[j].to_lowercase() {
+            word.push(lower);
+        }
+        j += 1;
+    }
+    (word, j)
+}
+
 /// Step 3: spoken forms of common abbreviations.
 fn expand_abbreviations(tokens: Vec<String>) -> Vec<String> {
     tokens
@@ -190,11 +217,93 @@ fn expand_abbreviations(tokens: Vec<String>) -> Vec<String> {
                 "sr" => "senior",
                 "vs" => "versus",
                 "etc" => "etcetera",
+                "ok" => "okay",
                 _ => return t,
             };
             replacement.to_string()
         })
         .collect()
+}
+
+/// Step 3b: spellings that differ only in spacing ("e mail" -> "email").
+fn join_split_words(tokens: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let word = tokens[i].as_str();
+        let next = tokens.get(i + 1).map(|s| s.as_str());
+        let joined = match (word, next) {
+            ("e", Some("mail")) => Some("email"),
+            _ => None,
+        };
+        if let Some(joined) = joined {
+            out.push(joined.to_string());
+            i += 2;
+        } else {
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Step 4a: drop the suffix of written ordinals ("21st" -> "21").
+fn remove_ordinal_suffixes(tokens: Vec<String>) -> Vec<String> {
+    tokens
+        .into_iter()
+        .map(|t| {
+            let bytes = t.as_bytes();
+            if bytes.len() > 2 {
+                let stem = &t[..t.len() - 2];
+                let suffix = &t[t.len() - 2..];
+                if !stem.is_empty()
+                    && stem.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(suffix, "st" | "nd" | "rd" | "th")
+                {
+                    return stem.to_string();
+                }
+            }
+            t
+        })
+        .collect()
+}
+
+/// Ordinal words that can finish a number ("twenty first" -> "twenty one").
+fn ordinal_to_cardinal(word: &str) -> Option<&'static str> {
+    let cardinal = match word {
+        "first" => "one",
+        "second" => "two",
+        "third" => "three",
+        "fourth" => "four",
+        "fifth" => "five",
+        "sixth" => "six",
+        "seventh" => "seven",
+        "eighth" => "eight",
+        "ninth" => "nine",
+        "tenth" => "ten",
+        "eleventh" => "eleven",
+        "twelfth" => "twelve",
+        "thirteenth" => "thirteen",
+        "fourteenth" => "fourteen",
+        "fifteenth" => "fifteen",
+        "sixteenth" => "sixteen",
+        "seventeenth" => "seventeen",
+        "eighteenth" => "eighteen",
+        "nineteenth" => "nineteen",
+        "twentieth" => "twenty",
+        "thirtieth" => "thirty",
+        "fortieth" => "forty",
+        "fiftieth" => "fifty",
+        "sixtieth" => "sixty",
+        "seventieth" => "seventy",
+        "eightieth" => "eighty",
+        "ninetieth" => "ninety",
+        "hundredth" => "hundred",
+        "thousandth" => "thousand",
+        "millionth" => "million",
+        _ => return None,
+    };
+    Some(cardinal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +316,8 @@ enum Kind {
     Tens,
     /// hundred, thousand, million
     Scale,
+    /// a token that was already written in digits
+    Digit,
 }
 
 /// A number word and its value.
@@ -248,17 +359,26 @@ fn number_word(word: &str) -> Option<(Kind, u64)> {
     Some((kind, value))
 }
 
-fn is_number_word(word: &str) -> bool {
-    number_word(word).is_some()
+fn is_scale_word(word: &str) -> bool {
+    matches!(number_word(word), Some((Kind::Scale, _)))
 }
 
-/// Parse one run of number words into one or more numbers.
+fn is_digits(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_number_token(word: &str) -> bool {
+    is_digits(word) || number_word(word).is_some()
+}
+
+/// Parse one run of number tokens (words and/or digit strings) into numbers.
 ///
 /// Only grammatically joined words form one number (`twenty one` -> 21,
-/// `one hundred five` -> 105, `nineteen eighty four` -> 1984). Separate
-/// spoken numbers stay separate (`seven thirty` -> 7, 30; `one two three` ->
-/// 1, 2, 3), so they line up with `7:30` and `1 2 3`.
-fn parse_run(run: &[&str]) -> Option<Vec<u64>> {
+/// `one hundred and five` -> 105, `ten million` -> 10000000). Separate spoken
+/// numbers stay separate (`seven thirty` -> 7, 30; `one two three` -> 1, 2, 3),
+/// and a row of two-digit groups joins into a year (`twenty twenty six` ->
+/// 2026, `nineteen eighty four` -> 1984).
+fn parse_run(run: &[String]) -> Option<Vec<u64>> {
     if run.is_empty() {
         return None;
     }
@@ -269,10 +389,22 @@ fn parse_run(run: &[&str]) -> Option<Vec<u64>> {
     let mut has_current = false;
     let mut prev: Option<Kind> = None;
 
-    for &word in run {
-        let (kind, value) = number_word(word)?;
+    for raw in run {
+        let (kind, value) = if is_digits(raw) {
+            (Kind::Digit, raw.parse::<u64>().ok()?)
+        } else {
+            number_word(raw)?
+        };
 
         match kind {
+            Kind::Digit => {
+                if has_current {
+                    out.push(total + current);
+                    total = 0;
+                }
+                current = value;
+                has_current = true;
+            }
             Kind::Scale => {
                 // A scale word multiplies what is pending ("one hundred"),
                 // or stands for one of itself ("hundred").
@@ -331,46 +463,94 @@ fn parse_run(run: &[&str]) -> Option<Vec<u64>> {
     }
 
     if out.is_empty() {
-        None
-    } else {
-        Some(out)
+        return None;
     }
+
+    // A row of two-digit groups is a year: "twenty twenty six" -> 2026.
+    if out.len() >= 2 && out.len() <= 3 && out.iter().all(|v| (10..=99).contains(v)) {
+        let mut joined: u64 = 0;
+        for value in &out {
+            joined = joined * 100 + value;
+        }
+        return Some(vec![joined]);
+    }
+
+    Some(out)
 }
 
-/// Step 4: replace runs of number words with digits.
+/// Steps 4b and 5: replace runs of number tokens with digits.
 fn normalize_numbers(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
 
     while i < tokens.len() {
-        if !is_number_word(&tokens[i]) {
+        if !is_number_token(&tokens[i]) {
             out.push(tokens[i].clone());
             i += 1;
             continue;
         }
 
-        let mut run: Vec<&str> = Vec::new();
+        let mut run: Vec<String> = Vec::new();
+        let mut last_kind: Option<Kind> = None;
+        let mut has_scale = false;
         let mut j = i;
+
         while j < tokens.len() {
             let word = tokens[j].as_str();
-            if is_number_word(word) {
-                run.push(word);
+
+            if is_digits(word) {
+                run.push(word.to_string());
+                last_kind = Some(Kind::Digit);
                 j += 1;
-            } else if word == "and"
-                && !run.is_empty()
-                && j + 1 < tokens.len()
-                && is_number_word(&tokens[j + 1])
-            {
-                // "one hundred and five": the "and" belongs to the number.
+                continue;
+            }
+
+            if let Some((kind, _)) = number_word(word) {
+                if kind == Kind::Scale {
+                    has_scale = true;
+                }
+                run.push(word.to_string());
+                last_kind = Some(kind);
                 j += 1;
-            } else {
+                continue;
+            }
+
+            // Ordinal words only finish a number after a tens or scale word
+            // ("twenty first" -> 21), so "one second" stays "1 second".
+            if let Some(cardinal) = ordinal_to_cardinal(word) {
+                let finishes_number = matches!(last_kind, Some(Kind::Tens) | Some(Kind::Scale));
+                if finishes_number && !run.is_empty() {
+                    if let Some((kind, _)) = number_word(cardinal) {
+                        if kind == Kind::Scale {
+                            has_scale = true;
+                        }
+                        last_kind = Some(kind);
+                    }
+                    run.push(cardinal.to_string());
+                    j += 1;
+                    continue;
+                }
                 break;
             }
+
+            // "between two and three" keeps its "and"; "one hundred and five"
+            // loses it, because a scale word is already in the number.
+            if word == "and"
+                && has_scale
+                && !run.is_empty()
+                && j + 1 < tokens.len()
+                && is_number_token(&tokens[j + 1])
+            {
+                j += 1;
+                continue;
+            }
+
+            break;
         }
 
         match parse_run(&run) {
             Some(values) => out.extend(values.iter().map(|v| v.to_string())),
-            None => out.extend(run.iter().map(|w| (*w).to_string())),
+            None => out.extend(run),
         }
         i = j;
     }
@@ -418,6 +598,14 @@ mod tests {
     }
 
     #[test]
+    fn millions_match_whether_written_as_words_or_digits() {
+        assert_eq!(normalize("ten million people"), normalize("10 million people"));
+        assert_eq!(normalize("ten million people"), "10000000 people");
+        assert_eq!(normalize("five million dollars"), normalize("$5 million"));
+        assert_eq!(normalize("five million dollars"), "5000000 dollars");
+    }
+
+    #[test]
     fn decimals_read_the_same_as_words() {
         assert_eq!(normalize("3.5 seconds"), "3 point 5 seconds");
         assert_eq!(normalize("three point five seconds"), "3 point 5 seconds");
@@ -435,6 +623,45 @@ mod tests {
     }
 
     #[test]
+    fn years_join_and_times_stay_split() {
+        assert_eq!(normalize("in twenty twenty six"), normalize("in 2026"));
+        assert_eq!(normalize("in twenty twenty six"), "in 2026");
+        assert_eq!(normalize("nineteen eighty four"), "1984");
+    }
+
+    #[test]
+    fn and_between_separate_numbers_is_kept() {
+        assert_eq!(
+            normalize("between two and three days"),
+            normalize("between 2 and 3 days")
+        );
+        assert_eq!(normalize("between two and three days"), "between 2 and 3 days");
+        // A scale word in the number still swallows the "and".
+        assert_eq!(normalize("one hundred and five"), "105");
+        assert_eq!(normalize("two thousand and twenty five"), "2025");
+    }
+
+    #[test]
+    fn ordinals_become_plain_numbers() {
+        assert_eq!(
+            normalize("the twenty first of may"),
+            normalize("the 21st of May")
+        );
+        assert_eq!(normalize("the twenty first of may"), "the 21 of may");
+        assert_eq!(normalize("the 3rd of June"), "the 3 of june");
+        // "one second" is a unit of time, not an ordinal.
+        assert_eq!(normalize("wait one second"), "wait 1 second");
+    }
+
+    #[test]
+    fn okay_and_email_match_their_spellings() {
+        assert_eq!(normalize("okay"), normalize("OK"));
+        assert_eq!(normalize("okay"), "okay");
+        assert_eq!(normalize("e mail"), normalize("email"));
+        assert_eq!(normalize("e mail"), "email");
+    }
+
+    #[test]
     fn separate_numbers_stay_separate() {
         // "seven thirty" is 7:30, not 37.
         assert_eq!(normalize("at seven thirty"), "at 7 30");
@@ -446,6 +673,9 @@ mod tests {
         assert_eq!(normalize("twenty one"), "21");
         assert_eq!(normalize("nine forty five"), "9 45");
         assert_eq!(normalize("at 9:45"), "at 9 45");
+        // Two separate digits are not a year.
+        assert_eq!(normalize("2 3"), "2 3");
+        assert_eq!(normalize("23"), "23");
     }
 
     #[test]

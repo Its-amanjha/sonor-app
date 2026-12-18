@@ -6,12 +6,15 @@ Status (round 2): the scoring code and `bench quick` compile and their tests
 pass. Build with the shared target folder (the tool links Whisper):
 
 ```
-CARGO_TARGET_DIR="F:\Sonar app\target" cargo test -p sonor-bench -j 2
-CARGO_TARGET_DIR="F:\Sonar app\target" cargo build -p sonor-bench -j 2 --release
+CARGO_TARGET_DIR="F:\Sonar app\target-pi-inf" cargo test -p sonor-bench -j 2
+CARGO_TARGET_DIR="F:\Sonar app\target-pi-inf" cargo build -p sonor-bench -j 2 --release
 ```
 
-Use the **release** binary (`target/release/bench.exe`) for timings; the debug
-build runs whisper.cpp unoptimized and is several times slower.
+Use the **release** binary (`target-pi-inf/release/bench.exe`) for timings; the
+debug build runs whisper.cpp unoptimized and `bench quick` refuses to save
+results from it. Bench-only dependencies: `claxon` 0.4.3 (Apache-2.0, FLAC
+decoding) and `whisper-rs` 0.16.0 (Unlicense, only to silence whisper.cpp's
+stdout logging until codex's branch silences it itself).
 
 ## What is here
 
@@ -25,7 +28,7 @@ bench/
     lib.rs                 re-exports normalize + word error rate
     normalize.rs           the one normalization function + unit tests
     wer.rs                 word error rate + unit tests
-    wav.rs                 16 kHz mono WAV reader (no external crates) + tests
+    wav.rs                 16 kHz mono WAV and FLAC (claxon) readers + tests
     quick.rs               `bench quick`: speech time and accuracy + tests
     main.rs                command line: `quick` (built), `full` (not built yet)
   tests/
@@ -84,9 +87,11 @@ target/release/bench.exe quick [--model PATH] [--clips MANIFEST] [--limit N] [--
   else `bench/private/sentences.tsv`.
 - Runs the model through `sonor-asr`'s `WhisperEngine`, i.e. the app's real
   settings (greedy, `best_of = 1`, `no_context`, single segment).
-- Clips are 16 kHz mono WAV. FLAC decoding is not supported yet (needs a
-  FLAC decoder crate, pending approval) — the LibriSpeech `.flac` clips will
-  be skipped with a message until then.
+- Clips are 16 kHz mono WAV or FLAC (FLAC through `claxon` 0.4.3, Apache-2.0),
+  so both the private recordings and the LibriSpeech `.flac` clips work.
+- Refuses to run (and never saves results) from a debug build; build with
+  `--release`. The JSON records the commit, model file and byte size, thread
+  count, cold start and the power fields (currently `unknown`).
 - Prints a table (audio seconds, transcribe seconds, real-time factor, errors,
   WER), the median / p95 / slowest-5%-mean time, the cold-start run (not
   counted), and writes `bench/results/<date>-<commit>.json`.
@@ -126,5 +131,5 @@ folder.
 - 5 / 15 / 30 s speech-time clips (concatenated or recorded) — `quick`
   currently times whatever clips are in the manifest.
 - Baseline numbers, the model comparison and `bench/REPORT.md`.
-- FLAC clip support for the LibriSpeech set.
 - Model downloads (see `MODELS.md`).
+- Power mode / plugged-in detection (the JSON fields are `unknown` for now).

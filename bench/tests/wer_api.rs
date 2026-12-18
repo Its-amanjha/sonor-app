@@ -170,3 +170,56 @@ fn dictation_sentences_match_written_model_output() {
         );
     }
 }
+
+#[test]
+fn round_three_pairs_score_zero_errors() {
+    let pairs = [
+        ("between two and three days", "between 2 and 3 days"),
+        ("ten million people", "10 million people"),
+        ("five million dollars", "$5 million"),
+        ("in twenty twenty six", "in 2026"),
+        ("the twenty first of may", "the 21st of May"),
+        ("okay", "OK"),
+        ("e mail", "email"),
+        ("one hundred and five", "105"),
+    ];
+
+    for (spoken, written) in pairs {
+        let score = word_error_rate(spoken, written);
+        assert_eq!(
+            score.counts.errors(),
+            0,
+            "{spoken:?} vs {written:?} -> {} vs {} ({score:?})",
+            normalize(spoken),
+            normalize(written)
+        );
+    }
+}
+
+#[test]
+fn different_numbers_still_count_as_errors() {
+    // Two separate digits are not the same as the two-digit number.
+    let score = word_error_rate("2 3", "23");
+    assert!(score.counts.errors() > 0, "score: {score:?}");
+
+    // A wrong number word is one substitution.
+    let score = word_error_rate("twenty one pilots", "twenty two pilots");
+    assert_eq!(score.counts.substitutions, 1);
+    assert_eq!(score.counts.errors(), 1);
+
+    // Different magnitudes are an error.
+    let score = word_error_rate("five million dollars", "five thousand dollars");
+    assert!(score.counts.errors() > 0, "score: {score:?}");
+
+    // A wrong year is an error.
+    let score = word_error_rate("in twenty twenty six", "in 2025");
+    assert!(score.counts.errors() > 0, "score: {score:?}");
+
+    // A missing "and" in separate numbers is an error.
+    let score = word_error_rate("between two and three days", "between two three days");
+    assert!(score.counts.errors() > 0, "score: {score:?}");
+
+    // A different ordinal is an error.
+    let score = word_error_rate("the twenty first of may", "the 22nd of May");
+    assert!(score.counts.errors() > 0, "score: {score:?}");
+}

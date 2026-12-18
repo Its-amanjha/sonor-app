@@ -20,3 +20,4 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sonor-asr = { path = "../crates/sonor-asr" }
 whisper-rs = "0.16.0"
+claxon = "0.4.3"

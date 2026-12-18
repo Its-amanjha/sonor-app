@@ -1,0 +1,8 @@
+# Read by every cargo command in this repository.
+[env]
+# whisper-rs-sys builds whisper.cpp through CMake, which drops the /O2 flag on
+# MSVC and leaves it unoptimized. MSVC reads extra flags from CL, and flags on
+# its own command line still win. Other compilers ignore CL.
+CL = "/O2 /Ob2 /DNDEBUG"
+# Do not tie the app to this computer's processor. AVX2 stays on.
+GGML_NATIVE = "OFF"

@@ -431,3 +431,86 @@ fn llm_output_that_keeps_the_trigger_is_accepted_and_expanded_last() {
     assert!(!out.used_fallback);
     assert_eq!(out.text, "Send it to sam@example.com, please.");
 }
+
+// --- Round 4: number words become digits ---
+
+#[test]
+fn number_words_become_digits_in_every_mode() {
+    // Raw mode converts too.
+    let out = process("page twenty two", LOUD, &ctx(CleanupMode::Raw), None);
+    assert_eq!(out.text, "page 22");
+
+    let out = process("page twenty two", LOUD, &ctx(CleanupMode::RulesOnly), None);
+    assert_eq!(out.text, "Page 22");
+
+    let out = process("um, fifty three", LOUD, &ctx(CleanupMode::RulesOnly), None);
+    assert_eq!(out.text, "53");
+
+    let out = process("seven thirty pm", LOUD, &ctx(CleanupMode::OpenAi), None);
+    assert_eq!(out.text, "7:30 pm");
+    assert!(out.used_fallback);
+}
+
+#[test]
+fn text_with_digits_is_not_changed() {
+    let raw = "load 3 files and twenty one things";
+    let out = process(raw, LOUD, &ctx(CleanupMode::Raw), None);
+    assert_eq!(out.text, raw);
+}
+
+#[test]
+fn number_conversion_keeps_line_breaks() {
+    let out = process(
+        "page twenty\npage thirty",
+        LOUD,
+        &ctx(CleanupMode::Raw),
+        None,
+    );
+    assert_eq!(out.text, "page 20\npage 30");
+
+    let out = process("first line\nsecond line", LOUD, &ctx(CleanupMode::Raw), None);
+    assert_eq!(out.text, "first line\nsecond line");
+}
+
+#[test]
+fn dictionary_entries_with_number_words_still_match() {
+    // Mishearing written with number words, saved spelling uses digits.
+    let context = with_dictionary(ctx(CleanupMode::RulesOnly), "Room 101", "room one oh one");
+    let out = process("book room one oh one", LOUD, &context, None);
+    assert_eq!(out.text, "Book Room 101");
+
+    // Saved spelling written with number words, and no mishearing at all.
+    let mut context = ctx(CleanupMode::RulesOnly);
+    context.dictionary.add(
+        "Chapter Three".to_string(),
+        vec![],
+        DictSource::Manual,
+    );
+    let out = process("open chapter three", LOUD, &context, None);
+    assert_eq!(out.text, "Open Chapter Three");
+
+    // A mishearing that stays words even after conversion (rtx forty ninety).
+    let context = with_dictionary(ctx(CleanupMode::RulesOnly), "RTX 4090", "rtx forty ninety");
+    let out = process("buy an rtx forty ninety", LOUD, &context, None);
+    assert_eq!(out.text, "Buy an RTX 4090");
+}
+
+#[test]
+fn snippet_triggers_with_number_words_still_match() {
+    let context = with_snippet(ctx(CleanupMode::RulesOnly), "chapter three", "Chapter 3: Getting Started");
+    let out = process("open chapter three", LOUD, &context, None);
+    assert_eq!(out.text, "Open Chapter 3: Getting Started");
+
+    let context = with_snippet(ctx(CleanupMode::RulesOnly), "my number", "555 0100");
+    let out = process("call my number", LOUD, &context, None);
+    assert_eq!(out.text, "Call 555 0100");
+}
+
+#[test]
+fn llm_must_keep_a_number_word_trigger() {
+    let context = with_snippet(ctx(CleanupMode::Local), "chapter three", "Chapter 3: Getting Started");
+    let mut llm = FixedLlm::ok("Open the chapter.");
+    let out = process("open chapter three", LOUD, &context, Some(&mut llm));
+    assert!(out.used_fallback);
+    assert_eq!(out.text, "Open Chapter 3: Getting Started");
+}

@@ -178,3 +178,122 @@ fn entry_with_mishearings_also_fixes_its_own_spelling() {
     assert_eq!(store.apply("pytorch and pie torch"), "PyTorch and PyTorch");
     assert_eq!(store.apply("PYTORCH"), "PyTorch");
 }
+
+// --- Round 4: dictionary.json is saved and loaded safely ---
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let path = temp_path(name);
+    let dir = path.parent().expect("parent").to_path_buf();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    dir
+}
+
+#[test]
+fn damaged_dictionary_is_backed_up_and_reported() {
+    use sonor_core::settings::LoadStatus;
+
+    let dir = fresh_dir("damaged");
+    let path = dir.join("dictionary.json");
+    let cut = r#"{"entries": [{"correct": "Sonor", "mishears": ["sonar"#;
+    std::fs::write(&path, cut).unwrap();
+
+    let load = DictionaryStore::load_checked(&path);
+    assert!(matches!(load.status, LoadStatus::Recovered { .. }));
+    assert!(load.store.entries.is_empty());
+    let warning = load.warning().expect("a warning for the user");
+    assert!(warning.contains("dictionary.broken.json"), "got: {warning}");
+
+    // The damaged file is untouched and a full copy exists.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), cut);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("dictionary.broken.json")).unwrap(),
+        cut
+    );
+
+    // `load` still works for old callers.
+    assert!(DictionaryStore::load(&path).entries.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_dictionary_has_no_warning() {
+    use sonor_core::settings::LoadStatus;
+
+    let dir = fresh_dir("missing");
+    let path = dir.join("dictionary.json");
+    let load = DictionaryStore::load_checked(&path);
+    assert_eq!(load.status, LoadStatus::Missing);
+    assert!(load.warning().is_none());
+    assert!(load.store.entries.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_save_is_atomic_and_leaves_no_temp_files() {
+    use sonor_core::settings::LoadStatus;
+
+    let dir = fresh_dir("atomic");
+    let path = dir.join("dictionary.json");
+    let mut store = DictionaryStore::default();
+    for i in 0..5 {
+        store.add(format!("Word{}", i), vec![format!("wurd{}", i)], DictSource::Manual);
+        store.save(&path).unwrap();
+    }
+
+    assert_eq!(dir_names(&dir), vec!["dictionary.json".to_string()]);
+    let load = DictionaryStore::load_checked(&path);
+    assert_eq!(load.status, LoadStatus::Loaded);
+    assert!(load.warning().is_none());
+    assert_eq!(load.store.entries.len(), 5);
+    assert_eq!(load.store.apply("wurd4"), "Word4");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_save_keeps_a_damaged_file_until_it_is_backed_up() {
+    use sonor_core::settings::LoadStatus;
+
+    let dir = fresh_dir("blocked");
+    let path = dir.join("dictionary.json");
+    let original = r#"{"entries": [{"correct": "Sonor""#;
+    std::fs::write(&path, original).unwrap();
+
+    // A folder where the backup should go makes the copy fail.
+    let blocked = dir.join("dictionary.broken.json");
+    std::fs::create_dir(&blocked).unwrap();
+
+    let load = DictionaryStore::load_checked(&path);
+    match &load.status {
+        LoadStatus::Recovered { backup, .. } => assert_eq!(backup, &None),
+        other => panic!("unexpected status: {other:?}"),
+    }
+    assert!(load.warning().unwrap().contains("could not be copied"));
+
+    let store = DictionaryStore::default();
+    assert!(store.save(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original,
+        "the save overwrote a damaged file that has no backup"
+    );
+
+    // Free the spot: the next save backs the old file up, then saves.
+    std::fs::remove_dir(&blocked).unwrap();
+    store.save(&path).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("dictionary.broken.json")).unwrap(),
+        original
+    );
+    assert_eq!(DictionaryStore::load_checked(&path).status, LoadStatus::Loaded);
+    let _ = std::fs::remove_dir_all(&dir);
+}

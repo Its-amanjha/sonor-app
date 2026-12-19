@@ -1,0 +1,22 @@
+[package]
+name = "sonor-app"
+version.workspace = true
+edition = "2024"
+rust-version = "1.99"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "sonor"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+sonor-core = { path = "../sonor-core" }
+# Rune is pre-release: this commit is pinned on purpose. Update it by hand only.
+rune = { git = "https://github.com/anomalyco/rune", rev = "cbb002beab2ee9957f9bff55b2674b353d7f2fa3" }
+
+[target.'cfg(windows)'.dependencies]
+sonor-audio = { path = "../sonor-audio" }
+sonor-cleanup = { path = "../sonor-cleanup" }
+sonor-platform = { path = "../sonor-platform" }

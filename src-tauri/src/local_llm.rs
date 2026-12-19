@@ -2,16 +2,22 @@
 //! llama.cpp and whisper.cpp never link into the same binary). One JSON request
 //! per line over stdio: `{messages: [...]}` -> `{text: "..."}`.
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
 
+#[cfg(not(target_os = "windows"))]
 pub struct LocalWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
+#[cfg(not(target_os = "windows"))]
 impl LocalWorker {
     pub fn spawn(worker_bin: &Path, model: &Path) -> anyhow::Result<Self> {
         let mut child = Command::new(worker_bin)
@@ -54,6 +60,7 @@ impl LocalWorker {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl Drop for LocalWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -180,6 +187,7 @@ pub fn model_path() -> PathBuf {
     dir.join("SmolLM2-1.7B-Instruct-Q4_K_M.gguf")
 }
 
+#[cfg(not(target_os = "windows"))]
 /// Spawn the worker if both the binary and the model are present.
 pub fn spawn_default() -> Option<LocalWorker> {
     let bin = worker_bin_path()?;

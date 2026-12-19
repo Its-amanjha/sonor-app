@@ -412,6 +412,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "claxon"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3365,6 +3371,7 @@ name = "sonor-asr"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "sonor-core",
  "whisper-rs",
 ]
 
@@ -3381,8 +3388,11 @@ name = "sonor-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "claxon",
  "serde",
  "serde_json",
+ "sonor-asr",
+ "whisper-rs",
 ]
 
 [[package]]
@@ -3420,7 +3430,13 @@ name = "sonor-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
+ "sonor-asr",
+ "sonor-audio",
+ "sonor-cleanup",
  "sonor-core",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -3440,6 +3456,7 @@ dependencies = [
  "sonor-audio",
  "sonor-cleanup",
  "sonor-core",
+ "sonor-platform",
  "strsim",
  "tauri",
  "tauri-build",

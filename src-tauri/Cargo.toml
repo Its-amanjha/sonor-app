@@ -17,6 +17,7 @@ sonor-core = { path = "../crates/sonor-core" }
 sonor-audio = { path = "../crates/sonor-audio" }
 sonor-asr = { path = "../crates/sonor-asr" }
 sonor-cleanup = { path = "../crates/sonor-cleanup" }
+sonor-platform = { path = "../crates/sonor-platform" }
 keyring = "3"
 strsim = "0.11"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

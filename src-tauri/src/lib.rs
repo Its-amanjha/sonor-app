@@ -72,6 +72,8 @@ fn build_overlay(app: &tauri::App) -> tauri::Result<WebviewWindow> {
     .always_on_top(true)
     .skip_taskbar(true)
     .focused(false)
+    // Showing the bar must not take focus from the app being dictated into.
+    .focusable(false)
     .resizable(false)
     .visible(false)
     .build()?;
@@ -405,7 +407,11 @@ pub fn run() {
                     }
                     "demo_rec" => emit_bar_state(app, "recording"),
                     "demo_idle" => emit_bar_state(app, "idle"),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        #[cfg(target_os = "windows")]
+                        win::shutdown();
+                        app.exit(0)
+                    }
                     _ => {}
                 });
             let icon_bytes = include_bytes!("../icons/32x32.png");

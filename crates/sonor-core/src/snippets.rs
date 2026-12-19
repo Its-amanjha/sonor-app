@@ -1,5 +1,15 @@
+//! Saved text snippets, loaded and saved safely.
+//!
+//! Saves are atomic (temp file and rename), and a damaged `snippets.json` is
+//! copied to `snippets.broken.json` before the built-in snippets are used, so
+//! the user's text is never thrown away by a save.
+
 use std::path::Path;
 use serde::{Deserialize, Serialize};
+
+use crate::settings::{
+    mark_needs_backup, quarantine_broken, read_text_with_retry, write_atomic, LoadStatus,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snippet {
@@ -11,8 +21,55 @@ pub struct Snippet {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SnippetStore {
     pub snippets: Vec<Snippet>,
+}
+
+/// Result of [`SnippetStore::load_checked`].
+#[derive(Debug, Clone)]
+pub struct SnippetLoad {
+    pub store: SnippetStore,
+    pub status: LoadStatus,
+}
+
+impl SnippetLoad {
+    /// A short sentence the user can see, or `None` when all is well.
+    pub fn warning(&self) -> Option<String> {
+        match &self.status {
+            LoadStatus::Loaded | LoadStatus::Missing => None,
+            LoadStatus::Recovered {
+                backup: Some(path),
+                reason,
+            } => Some(format!(
+                "snippets.json could not be used ({}). The built-in snippets are in use and the old file was copied to {}.",
+                reason,
+                path.display()
+            )),
+            LoadStatus::Recovered {
+                backup: None,
+                reason,
+            } => Some(format!(
+                "snippets.json could not be used ({}). The built-in snippets are in use and the old file could not be copied.",
+                reason
+            )),
+        }
+    }
+}
+
+fn recover(path: &Path, reason: &str) -> LoadStatus {
+    let backup = match quarantine_broken(path) {
+        Ok(backup) => Some(backup),
+        // No copy yet: a later save must not overwrite the old file.
+        Err(_) => {
+            mark_needs_backup(path);
+            None
+        }
+    };
+    LoadStatus::Recovered {
+        backup,
+        reason: reason.to_string(),
+    }
 }
 
 impl SnippetStore {
@@ -39,23 +96,47 @@ impl SnippetStore {
         }
     }
 
+    /// Load the snippets, or the built-in ones. A fresh install writes the
+    /// defaults; a damaged file is copied to `snippets.broken.json` and left
+    /// as it is until the user saves. Use [`SnippetStore::load_checked`] to
+    /// also learn about a damaged file.
     pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(store) = serde_json::from_str::<SnippetStore>(&content) {
-                return store;
-            }
+        let load = Self::load_checked(path);
+        if load.status == LoadStatus::Missing {
+            // First run: write the default snippets.
+            let _ = load.store.save(path);
         }
-        let store = Self::new();
-        let _ = store.save(path);
-        store
+        load.store
     }
 
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    pub fn load_checked(path: &Path) -> SnippetLoad {
+        match read_text_with_retry(path) {
+            Ok(content) => match serde_json::from_str::<SnippetStore>(&content) {
+                Ok(store) => SnippetLoad {
+                    store,
+                    status: LoadStatus::Loaded,
+                },
+                Err(_) => SnippetLoad {
+                    store: Self::new(),
+                    status: recover(path, "invalid JSON"),
+                },
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SnippetLoad {
+                store: Self::new(),
+                status: LoadStatus::Missing,
+            },
+            Err(_) => SnippetLoad {
+                store: Self::new(),
+                status: recover(path, "file could not be read"),
+            },
         }
+    }
+
+    /// Save atomically. A damaged file that has no backup yet is copied first
+    /// (or the save fails, so the old file is never lost).
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        write_atomic(path, json.as_bytes())?;
         Ok(())
     }
 

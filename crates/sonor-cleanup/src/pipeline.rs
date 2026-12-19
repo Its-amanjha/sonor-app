@@ -4,6 +4,7 @@ use sonor_core::settings::CleanupMode;
 use sonor_core::snippets::SnippetStore;
 use sonor_core::types::LlmCleaner;
 
+use crate::numbers;
 use crate::rules::{CleanupProvider, RuleBasedProvider};
 
 /// Clips whose loudest short-window RMS is at or below this level count as
@@ -94,10 +95,10 @@ pub struct PipelineOutput {
 
 /// Turn a raw transcript into the text that gets pasted.
 ///
-/// Order: silence check, dictionary, cleanup for the chosen mode, safety check,
-/// snippets. Snippets are expanded last so the text the user saved is pasted
-/// exactly, without the cleaner touching it. Never panics and never calls the
-/// model outside Local mode.
+/// Order: silence check, number words to digits, dictionary, cleanup for the
+/// chosen mode, safety check, snippets. Snippets are expanded last so the text
+/// the user saved is pasted exactly, without the cleaner touching it. Never
+/// panics and never calls the model outside Local mode.
 pub fn process(
     raw: &str,
     clip_peak_rms: f32,
@@ -116,8 +117,29 @@ pub fn process(
         return empty();
     }
 
-    // 2. Dictionary: fix known mishearings.
-    let after_dictionary = ctx.dictionary.apply(&after_silence);
+    // 2. The model writes numbers as words, so "fifty three" becomes "53".
+    //    Text that already has digits is left untouched. This runs in every
+    //    mode, Raw included.
+    let after_numbers = if after_silence.chars().any(|c| c.is_ascii_digit()) {
+        after_silence.clone()
+    } else {
+        numbers::to_digits(&after_silence)
+    };
+
+    // 3. Dictionary: fix known mishearings. Entries and mishearings written
+    //    with number words still match: mishearings are also compared in digit
+    //    form, and when that finds nothing the original text is tried.
+    let digit_dictionary = dictionary_with_numbers(&ctx.dictionary);
+    let mut after_dictionary = digit_dictionary.apply(&after_numbers);
+    if after_dictionary == after_numbers {
+        // No digit-form mishearing matched: try the original number-word text
+        // so an entry written with number words still works. Keep the digits
+        // when that changes nothing either.
+        let original = ctx.dictionary.apply(&after_silence);
+        if original != after_silence {
+            after_dictionary = original;
+        }
+    }
     let prepared = after_dictionary.trim().to_string();
     if prepared.is_empty() {
         return empty();
@@ -161,10 +183,33 @@ pub fn process(
     };
 
     // 5. Snippets last: the saved expansion is pasted exactly as written.
+    //    A trigger written with number words still matches the digit text.
     PipelineOutput {
-        text: ctx.snippets.expand(&cleaned),
+        text: snippets_with_numbers(&ctx.snippets).expand(&cleaned),
         used_fallback,
     }
+}
+
+/// A copy of the dictionary whose mishearings are also written in digit form,
+/// so a mishearing like "room one oh one" matches "room 101".
+fn dictionary_with_numbers(store: &DictionaryStore) -> DictionaryStore {
+    let mut copy = store.clone();
+    for entry in &mut copy.entries {
+        for mishear in &mut entry.mishears {
+            *mishear = numbers::to_digits(mishear);
+        }
+    }
+    copy
+}
+
+/// A copy of the snippets whose triggers are also written in digit form, so a
+/// trigger like "chapter three" matches "chapter 3".
+fn snippets_with_numbers(store: &SnippetStore) -> SnippetStore {
+    let mut copy = store.clone();
+    for snippet in &mut copy.snippets {
+        snippet.trigger = numbers::to_digits(&snippet.trigger);
+    }
+    copy
 }
 
 /// True when the model dropped a snippet trigger that was in its input.
@@ -177,7 +222,13 @@ fn lost_snippet_trigger(before: &str, after: &str, ctx: &PipelineContext) -> boo
             return false;
         }
         let trigger = s.trigger.trim().to_lowercase();
-        !trigger.is_empty() && before_lc.contains(&trigger) && !after_lc.contains(&trigger)
+        if trigger.is_empty() {
+            return false;
+        }
+        let digit_trigger = numbers::to_digits(&trigger).to_lowercase();
+        let in_before = before_lc.contains(&trigger) || before_lc.contains(&digit_trigger);
+        let in_after = after_lc.contains(&trigger) || after_lc.contains(&digit_trigger);
+        in_before && !in_after
     })
 }
 

@@ -1,5 +1,15 @@
+//! The user's dictionary of mishearings and their correct spelling, saved safely.
+//!
+//! Saves are atomic (temp file and rename), and a damaged `dictionary.json` is
+//! copied to `dictionary.broken.json` before an empty dictionary is used, so
+//! the user's words are never thrown away by the next save.
+
 use std::path::Path;
 use serde::{Deserialize, Serialize};
+
+use crate::settings::{
+    mark_needs_backup, quarantine_broken, read_text_with_retry, write_atomic, LoadStatus,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DictSource {
@@ -15,26 +25,79 @@ pub struct DictionaryEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DictionaryStore {
     pub entries: Vec<DictionaryEntry>,
 }
 
+/// Result of [`DictionaryStore::load_checked`].
+#[derive(Debug, Clone)]
+pub struct DictionaryLoad {
+    pub store: DictionaryStore,
+    pub status: LoadStatus,
+}
+
+impl DictionaryLoad {
+    /// A short sentence the user can see, or `None` when all is well.
+    pub fn warning(&self) -> Option<String> {
+        match &self.status {
+            LoadStatus::Loaded | LoadStatus::Missing => None,
+            LoadStatus::Recovered {
+                backup: Some(path),
+                reason,
+            } => Some(format!(
+                "dictionary.json could not be used ({}). Your words were not loaded and the old file was copied to {}.",
+                reason,
+                path.display()
+            )),
+            LoadStatus::Recovered {
+                backup: None,
+                reason,
+            } => Some(format!(
+                "dictionary.json could not be used ({}). Your words were not loaded and the old file could not be copied.",
+                reason
+            )),
+        }
+    }
+}
+
 impl DictionaryStore {
+    /// Load the dictionary, or an empty one. A damaged file is copied to
+    /// `dictionary.broken.json` first. Use [`DictionaryStore::load_checked`] to
+    /// also learn about a damaged file.
     pub fn load(path: &Path) -> Self {
-        if let Ok(data) = std::fs::read_to_string(path) {
-            serde_json::from_str(&data).unwrap_or_default()
-        } else {
-            Self::default()
+        Self::load_checked(path).store
+    }
+
+    pub fn load_checked(path: &Path) -> DictionaryLoad {
+        match read_text_with_retry(path) {
+            Ok(raw) => match serde_json::from_str::<DictionaryStore>(&raw) {
+                Ok(store) => DictionaryLoad {
+                    store,
+                    status: LoadStatus::Loaded,
+                },
+                Err(_) => DictionaryLoad {
+                    store: Self::default(),
+                    status: recover(path, "invalid JSON"),
+                },
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => DictionaryLoad {
+                store: Self::default(),
+                status: LoadStatus::Missing,
+            },
+            Err(_) => DictionaryLoad {
+                store: Self::default(),
+                status: recover(path, "file could not be read"),
+            },
         }
     }
 
+    /// Save atomically. A damaged file that has no backup yet is copied first
+    /// (or the save fails, so the old file is never lost).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let data = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(path, data)
+        write_atomic(path, data.as_bytes())
     }
 
     pub fn add(&mut self, correct: String, mishears: Vec<String>, source: DictSource) {
@@ -133,6 +196,21 @@ impl DictionaryStore {
         }
 
         out
+    }
+}
+
+fn recover(path: &Path, reason: &str) -> LoadStatus {
+    let backup = match quarantine_broken(path) {
+        Ok(backup) => Some(backup),
+        // No copy yet: a later save must not overwrite the old file.
+        Err(_) => {
+            mark_needs_backup(path);
+            None
+        }
+    };
+    LoadStatus::Recovered {
+        backup,
+        reason: reason.to_string(),
     }
 }
 

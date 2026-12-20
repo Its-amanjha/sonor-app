@@ -157,3 +157,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(windows)]
+mod peel;
+#[cfg(windows)]
+pub use peel::PeelEngine;

@@ -9,3 +9,7 @@ license.workspace = true
 whisper-rs = "0.16.0"
 anyhow = { workspace = true }
 sonor-core = { path = "../sonor-core" }
+
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

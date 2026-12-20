@@ -1,7 +1,7 @@
 //! What you said. The latest dictation is the largest thing in the window, and
 //! only the list under it scrolls.
 
-use rune::{El, Icon, LocalTime, OverscrollBehavior, ScrollSpec, TextEdit, TextWrap, Tx, col, el, icon, row, text, text_input};
+use rune::{El, Icon, LocalTime, OverscrollBehavior, ScrollSpec, TextEdit, TextWrap, Tx, col, icon, row, text, text_input};
 use sonor_core::HistoryItem;
 
 use crate::app::Sonor;
@@ -163,8 +163,9 @@ fn headline(app: &Sonor, latest: &Said, today: i64, t: &Theme) -> El {
         .pt(12.0)
         .gap(14.0)
         .child(
-            el().key(latest.id.as_str()).min_h(80.0).max_w(780.0).child(
+            col().key(latest.id.as_str()).w_full().min_h(80.0).max_w(780.0).child(
                 text(latest.text.clone())
+                    .key("latest-text")
                     .role("heading")
                     .font(font)
                     .color(t.ink)
@@ -275,7 +276,9 @@ fn said_row(app: &Sonor, said: &Said, t: &Theme) -> El {
             }
         })
         .child(
-            el().grow(1.0).min_w(0.0).child(text(said.text.clone()).font(theme::ROW).color(t.ink).wrap().max_lines(3)),
+            col().grow(1.0).min_w(0.0).child(
+                text(said.text.clone()).key("said").font(theme::ROW).color(t.ink).wrap().max_lines(3),
+            ),
         )
         .child(row().w(150.0).justify_end().child(text(meta).font(theme::SMALL).color(t.soft).truncate()))
 }

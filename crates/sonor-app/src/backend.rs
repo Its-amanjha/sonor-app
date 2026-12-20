@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sonor_cleanup::{PipelineContext, process};
 use sonor_core::{
-    BarState, CleanupMode, DictionaryStore, EngineEvent, HistoryItem, LlmCleaner, PromptStore, Settings, SnippetStore,
+    BarState, CleanupMode, DictionaryStore, EngineEvent, HistoryItem, LlmCleaner, LoadStatus, PromptStore, Settings, SnippetStore,
     StatsStore, stats,
 };
 use sonor_platform::{DictationEngine, EngineControls, LocalLlmCleaner};
@@ -59,13 +59,20 @@ impl Store {
         std::fs::create_dir_all(&dir)?;
         let settings = Settings::load_checked(&dir.join("settings.json"));
         let stats = StatsStore::load_checked(&dir.join("stats.json"));
-        for warning in [settings.warning(), stats.warning()].into_iter().flatten() {
+        let dictionary = DictionaryStore::load_checked(&dir.join("dictionary.json"));
+        let snippets_path = dir.join("snippets.json");
+        let snippets = SnippetStore::load_checked(&snippets_path);
+        if snippets.status == LoadStatus::Missing {
+            snippets.store.save(&snippets_path)?;
+        }
+        let warnings = [settings.warning(), stats.warning(), dictionary.warning(), snippets.warning()];
+        for warning in warnings.into_iter().flatten() {
             eprintln!("[sonor] {warning}");
         }
         Ok(Self {
             settings: Mutex::new(settings.settings),
-            dictionary: Mutex::new(DictionaryStore::load(&dir.join("dictionary.json"))),
-            snippets: Mutex::new(SnippetStore::load_or_default(&dir.join("snippets.json"))),
+            dictionary: Mutex::new(dictionary.store),
+            snippets: Mutex::new(snippets.store),
             prompts: Mutex::new(PromptStore::load_or_default(&dir.join("prompts.json"))),
             stats: Mutex::new(stats.store),
             llm: Mutex::new(None),

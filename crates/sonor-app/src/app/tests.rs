@@ -34,6 +34,11 @@ fn the_dock_stays_at_the_bottom_however_long_the_history_is() {
     assert_eq!((y + h, h), (theme::WINDOW.1, 76.0));
     let [_, _, _, list] = rt.presented("list").unwrap().0;
     assert!(list > 100.0, "the list keeps room under a long headline, got {list}");
+    for key in ["latest-text", "said"] {
+        let [x, _, w, h] = rt.presented(key).unwrap().0;
+        assert!(x + w <= theme::WINDOW.0 - theme::SIDE + 0.5, "{key} stays inside the window");
+        assert!(h > 60.0, "{key} wraps, got {h} high");
+    }
 }
 
 #[test]
@@ -53,8 +58,8 @@ fn copy_says_so_for_a_moment() {
     press(&mut rt, "copy-latest");
     assert!(rt.state.is_copied("latest"));
     let until = rt.state.copied.as_ref().unwrap().1;
-    assert!(!poll(&mut rt.state, until - 0.1, &mut Tx::at(until - 0.1)));
-    assert!(poll(&mut rt.state, until, &mut Tx::at(until)));
+    assert!(!rt.state.expire(until - 0.1));
+    assert!(rt.state.expire(until));
     assert!(!rt.state.is_copied("latest"));
 }
 

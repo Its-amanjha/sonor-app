@@ -27,7 +27,7 @@ fn spec() -> AppSpec<Sonor> {
             ("long", |s| {
                 sample(s);
                 let long = "So the plan is to finish the window first, then the floating bar, and after that the settings. ".repeat(12);
-                s.set_history(vec![said(&long, 1, "Word"), said("Thanks, I will check it tonight.", 3, "Outlook")], 1284);
+                s.set_history(vec![said(&long, 1, "Word"), said(&long, 2, "Word"), said("Thanks, I will check it tonight.", 3, "Outlook")], 1284);
             }),
             ("empty", |_| {}),
             ("listening", |s| {

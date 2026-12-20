@@ -115,6 +115,18 @@ impl Sonor {
         tx.wake_at_key(WakeKey::new(2), until);
     }
 
+    /// Clears "Copied" and the notice when their time is over. True when something changed.
+    fn expire(&mut self, clock: f64) -> bool {
+        let mut changed = false;
+        for timed in [&mut self.copied, &mut self.notice] {
+            if timed.as_ref().is_some_and(|(_, until)| clock >= *until) {
+                *timed = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn hold(&mut self, down: bool, tx: &mut Tx) {
         let Some(controls) = &self.controls else { return };
         let sent = if down { controls.start_recording() } else { controls.stop_recording() };
@@ -124,16 +136,8 @@ impl Sonor {
     }
 }
 
-/// Clears "Copied" and the notice when their time is over.
 pub fn poll(app: &mut Sonor, clock: f64, _: &mut Tx) -> bool {
-    let mut changed = false;
-    for timed in [&mut app.copied, &mut app.notice] {
-        if timed.as_ref().is_some_and(|(_, until)| clock >= *until) {
-            *timed = None;
-            changed = true;
-        }
-    }
-    changed
+    app.expire(clock)
 }
 
 pub fn view(app: &Sonor, cx: &mut Cx<Sonor>) -> El {

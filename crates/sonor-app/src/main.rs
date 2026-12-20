@@ -101,6 +101,7 @@ fn main() {
         .init(move || Sonor::new(Some(state)))
         .titlebar(Titlebar::new(theme::HEADER).controls(false))
         .window_options(WindowOptions::default().resizable(false).transparent(true))
+        .centered()
         .window_backdrop(WindowBackdrop::Acrylic)
         .color_scheme(ColorScheme::Dark)
         .keep_running();

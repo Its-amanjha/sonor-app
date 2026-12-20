@@ -6,13 +6,13 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
 };
 
 use anyhow::{anyhow, Context, Result};
-use sonor_asr::WhisperEngine;
+use sonor_asr::{PeelEngine, WhisperEngine};
 use sonor_core::{AsrEngine, AudioClip, EngineEvent};
 
 use crate::{
@@ -44,6 +44,7 @@ impl EngineControls {
 
 pub struct DictationEngine {
     controls: EngineControls,
+    active_asr: Arc<OnceLock<String>>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     hook: Option<KeyboardHook>,
@@ -51,19 +52,58 @@ pub struct DictationEngine {
 
 impl DictationEngine {
     /// Starts Windows push-to-talk. The app supplies its text processing function.
-    /// The transcription worker loads the model at startup.
+    /// The worker looks for a sibling peel-listen-1 directory before Whisper.
     pub fn spawn(
         model_path: PathBuf,
         clean: impl FnMut(&str, f32) -> String + Send + 'static,
     ) -> Result<(Self, Receiver<EngineEvent>)> {
-        Self::spawn_with_threads(model_path, WhisperEngine::default_thread_count(), clean)
+        let peel_root = model_path
+            .parent()
+            .map(|parent| parent.join("peel-listen-1"));
+        Self::spawn_models(
+            peel_root,
+            model_path,
+            WhisperEngine::default_thread_count(),
+            clean,
+        )
     }
 
+    /// Starts a Whisper-only engine with an explicit inference thread count.
     pub fn spawn_with_threads(
         model_path: PathBuf,
         threads: NonZeroUsize,
         clean: impl FnMut(&str, f32) -> String + Send + 'static,
     ) -> Result<(Self, Receiver<EngineEvent>)> {
+        Self::spawn_models(None, model_path, threads, clean)
+    }
+
+    /// Start with the Peel 71 MB distribution and fall back to Whisper if it cannot load.
+    pub fn spawn_with_peel(
+        peel_root: PathBuf,
+        whisper_path: PathBuf,
+        clean: impl FnMut(&str, f32) -> String + Send + 'static,
+    ) -> Result<(Self, Receiver<EngineEvent>)> {
+        Self::spawn_models(
+            Some(peel_root),
+            whisper_path,
+            WhisperEngine::default_thread_count(),
+            clean,
+        )
+    }
+
+    /// Speech engine selected by the background loader. None until a model loads.
+    pub fn active_asr(&self) -> Option<&str> {
+        self.active_asr.get().map(String::as_str)
+    }
+
+    fn spawn_models(
+        peel_root: Option<PathBuf>,
+        whisper_path: PathBuf,
+        threads: NonZeroUsize,
+        clean: impl FnMut(&str, f32) -> String + Send + 'static,
+    ) -> Result<(Self, Receiver<EngineEvent>)> {
+        let active_asr = Arc::new(OnceLock::new());
+        let worker_asr = Arc::clone(&active_asr);
         let (commands, command_rx) = mpsc::channel();
         let worker_commands = commands.clone();
         let reset_hook = Arc::new(AtomicBool::new(false));
@@ -79,7 +119,9 @@ impl DictationEngine {
                         reset_hook: worker_reset,
                     },
                     WindowsProcessor {
-                        model_path,
+                        peel_root,
+                        whisper_path,
+                        active_asr: worker_asr,
                         threads,
                         model: None,
                         clean,
@@ -93,6 +135,7 @@ impl DictationEngine {
 
         let mut engine = Self {
             controls: EngineControls(commands),
+            active_asr,
             stopping,
             worker: Some(worker),
             hook: None,
@@ -171,7 +214,9 @@ impl CaptureBackend for WindowsCapture {
 }
 
 struct WindowsProcessor<F> {
-    model_path: PathBuf,
+    peel_root: Option<PathBuf>,
+    active_asr: Arc<OnceLock<String>>,
+    whisper_path: PathBuf,
     threads: NonZeroUsize,
     model: Option<Box<dyn AsrEngine>>,
     clean: F,
@@ -183,9 +228,10 @@ impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
 
     fn warm_up(&mut self) -> Result<()> {
         if self.model.is_none() {
-            let engine = WhisperEngine::load_with_threads(&self.model_path, self.threads)
-                .context("could not load speech model")?;
-            self.model = Some(Box::new(engine));
+            let engine = load_asr(self.peel_root.as_deref(), &self.whisper_path, self.threads)?;
+            let _ = self.active_asr.set(engine.name().to_owned());
+            eprintln!("Sonor speech engine: {}", engine.name());
+            self.model = Some(engine);
         }
         Ok(())
     }
@@ -223,5 +269,83 @@ impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
 
     fn paste(&self, target: Self::Target, text: &str, recording: &Recording) -> Result<()> {
         target.paste(text, recording)
+    }
+}
+
+fn load_asr(
+    peel_root: Option<&std::path::Path>,
+    whisper_path: &std::path::Path,
+    threads: NonZeroUsize,
+) -> Result<Box<dyn AsrEngine>> {
+    let peel_error = match peel_root {
+        Some(root) => match PeelEngine::load(root) {
+            Ok(peel) => return Ok(Box::new(peel)),
+            Err(error) => Some(error),
+        },
+        None => None,
+    };
+    let whisper = WhisperEngine::load_with_threads(whisper_path, threads);
+    match (whisper, peel_error) {
+        (Ok(engine), _) => Ok(Box::new(engine)),
+        (Err(whisper), Some(peel)) => Err(anyhow!(
+            "could not load speech model. Peel: {peel:#}. Whisper: {whisper:#}"
+        )),
+        (Err(error), None) => Err(error).context("could not load speech model"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    fn missing_path() -> &'static Path {
+        Path::new("missing-sonor-model-for-test")
+    }
+
+    #[test]
+    #[ignore = "requires SONOR_TEST_PEEL_MODEL"]
+    fn peel_is_selected_without_loading_whisper() {
+        let root = PathBuf::from(std::env::var_os("SONOR_TEST_PEEL_MODEL").unwrap());
+        let selected = load_asr(Some(&root), missing_path(), NonZeroUsize::MIN).unwrap();
+        assert_eq!(selected.name(), "Peel Listen 1");
+    }
+
+    #[test]
+    #[ignore = "requires SONOR_TEST_WHISPER_MODEL"]
+    fn missing_peel_selects_whisper() {
+        let whisper = PathBuf::from(std::env::var_os("SONOR_TEST_WHISPER_MODEL").unwrap());
+        let mut processor = WindowsProcessor {
+            peel_root: Some(missing_path().into()),
+            whisper_path: whisper,
+            threads: NonZeroUsize::MIN,
+            active_asr: Arc::new(OnceLock::new()),
+            model: None,
+            clean: |_: &str, _: f32| String::new(),
+        };
+        processor.warm_up().unwrap();
+        assert_eq!(
+            processor.active_asr.get().map(String::as_str),
+            Some("Whisper")
+        );
+    }
+
+    #[test]
+    fn missing_both_models_emits_failed() {
+        let (engine, events) = DictationEngine::spawn_with_peel(
+            missing_path().into(),
+            missing_path().into(),
+            |text, _| text.into(),
+        )
+        .unwrap();
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, EngineEvent::Failed { message }
+            if message.contains("Peel:") && message.contains("Whisper:")));
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::BarState(sonor_core::BarState::Error)
+        ));
+        assert_eq!(engine.active_asr(), None);
+        engine.shutdown();
     }
 }

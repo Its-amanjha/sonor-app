@@ -3,6 +3,8 @@
 mod app;
 mod backend;
 mod bar;
+mod icons;
+mod parts;
 mod screens;
 mod theme;
 mod wave;
@@ -10,7 +12,7 @@ mod wave;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune::{App, AppHandle, AppSpec, OverlayHandle, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowOptions};
+use rune::{App, AppHandle, AppSpec, ColorScheme, OverlayHandle, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowBackdrop, WindowOptions};
 use sonor_core::HistoryItem;
 
 use app::{Phase, Sonor, Tab};
@@ -27,13 +29,13 @@ fn spec() -> AppSpec<Sonor> {
             ("long", |s| {
                 sample(s);
                 let long = "So the plan is to finish the window first, then the floating bar, and after that the settings. ".repeat(12);
-                s.set_history(vec![said(&long, 1, "Word"), said(&long, 2, "Word"), said("Thanks, I will check it tonight.", 3, "Outlook")], 1284);
+                s.history.set(vec![said(&long, 1, "WINWORD.EXE"), said("Thanks, I will check it tonight.", 3, "olk.exe")]);
             }),
             ("empty", |_| {}),
             ("listening", |s| {
                 sample(s);
                 s.phase = Phase::Listening;
-                (0..56).for_each(|i| s.wave.push((i as f32 * 0.9).sin().abs() * (i as f32 * 0.23).sin().abs()));
+                (0..46).for_each(|i| s.wave.push((i as f32 * 0.9).sin().abs() * (i as f32 * 0.23).sin().abs()));
             }),
             ("writing", |s| {
                 sample(s);
@@ -43,17 +45,17 @@ fn spec() -> AppSpec<Sonor> {
             ("notes", |s| s.tab = Tab::Notes),
             ("settings", |s| s.tab = Tab::Settings),
         ],
-        fonts: &[include_bytes!("../fonts/SchibstedGrotesk.ttf")],
-        families: ("Schibsted Grotesk", "ui-monospace"),
+        fonts: &[include_bytes!("../fonts/Geist.ttf")],
+        families: ("Geist", "ui-monospace"),
         poll: Some(app::poll),
+        on_key: Some(app::on_key),
         ..AppSpec::new("Sonor", theme::WINDOW, || Sonor::new(None), app::view)
     }
 }
 
 /// Made-up dictations for pictures and layout checks.
 fn sample(s: &mut Sonor) {
-    s.set_history(
-        vec![
+    s.history.set(vec![
             said("Please send the document to my number before 7:30.", 1, "Notepad"),
             said("Open the settings file and change the hotkey to F8.", 25, "VS Code"),
             said("The meeting moved to Thursday at 11, so we have two more days for the slides.", 43, "Slack"),
@@ -61,9 +63,7 @@ fn sample(s: &mut Sonor) {
             said("Fix the paste bug first, then look at the slow clips.", 1500, "VS Code"),
             said("Book a table for four on Saturday evening.", 1535, "Chrome"),
             said("Can you share the notes from the design call?", 4400, "Slack"),
-        ],
-        1284,
-    );
+    ]);
 }
 
 fn said(text: &str, minutes_ago: u64, app: &str) -> HistoryItem {
@@ -99,8 +99,10 @@ fn main() {
     let state = store.clone();
     let mut app = App::new(spec())
         .init(move || Sonor::new(Some(state)))
-        .titlebar(Titlebar::new(56.0).controls(false))
-        .window_options(WindowOptions::default().resizable(false))
+        .titlebar(Titlebar::new(theme::HEADER).controls(false))
+        .window_options(WindowOptions::default().resizable(false).transparent(true))
+        .window_backdrop(WindowBackdrop::Acrylic)
+        .color_scheme(ColorScheme::Dark)
         .keep_running();
     let (bar, wave) = bar::install(&mut app);
     let handle = app.handle();
@@ -118,7 +120,11 @@ fn main() {
         match Backend::start(store.clone(), screen.clone()) {
             Ok(backend) => {
                 let controls = backend.controls();
-                handle.update(move |s, _| s.controls = Some(controls));
+                let window = handle.clone();
+                handle.update(move |s, _| {
+                    s.controls = Some(controls);
+                    s.handle = Some(window);
+                });
                 *started = Some((backend, tray(&handle)));
             }
             Err(error) => {
@@ -200,10 +206,15 @@ impl Ui for Screen {
         });
     }
 
-    fn completed(&self, words: u32) {
-        let (items, week) = (self.store.history(), self.store.words_this_week());
+    fn completed(&self, words: u32, text: String, app: Option<String>) {
+        let items = self.store.history();
+        // Sonor's own window gets no paste, so the open page takes the text itself.
+        let here = app.is_some_and(|app| icons::app_name(&app) == "Sonor");
         self.app.update(move |s, _| {
-            s.set_history(items, week);
+            s.history.set(items);
+            if here && s.tab == Tab::Notes {
+                screens::notes::dictated(s, &text);
+            }
             s.phase = Phase::Idle;
         });
         if words > 0 {

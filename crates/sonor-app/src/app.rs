@@ -1,29 +1,24 @@
-//! The window: header, one of four screens, and the dock at the bottom.
+//! The window: pages at the top, one page in the middle, and the bar at the bottom.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use rune::{Color, Current, Cx, El, Icon, LiveRegion, Tx, WakeKey, col, el, icon, row, text};
-use sonor_core::HistoryItem;
+use rune::{AppHandle, Color, Current, Cx, El, Icon, KeyEvent, LiveRegion, Tx, WakeKey, col, icon, row, text};
 use sonor_platform::EngineControls;
 
 use crate::backend::Store;
 use crate::screens::history::History;
+use crate::screens::notes::Notes;
+use crate::screens::settings::SettingsPage;
+use crate::screens::words::Words;
+use crate::screens;
+use crate::{icons, parts};
 use crate::theme::{self, Theme};
 use crate::wave::Wave;
 
-const DOCK_BARS: usize = 56;
+const WAVE_BARS: usize = 46;
 const COPIED_FOR: Duration = Duration::from_millis(1400);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
-
-static MINIMIZE: Icon = Icon {
-    name: "sonor-minimize", view: 12.0,
-    body: r#"<path d="M1 6h10" fill="none" stroke="currentColor" stroke-width="1.4"/>"#,
-};
-static CLOSE: Icon = Icon {
-    name: "sonor-close", view: 12.0,
-    body: r#"<path d="M1.5 1.5l9 9M10.5 1.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.4"/>"#,
-};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Tab {
@@ -59,15 +54,19 @@ pub struct Sonor {
     pub tab: Tab,
     pub phase: Phase,
     pub history: History,
-    pub words_this_week: u64,
+    pub words: Words,
+    pub notes: Notes,
+    pub settings: SettingsPage,
     /// Which "Copy" control says "Copied" now, and until when.
     copied: Option<(String, f64)>,
-    /// A problem to show in the dock, and until when.
+    /// A problem to show in the bar at the bottom, and until when.
     notice: Option<(String, f64)>,
     pub wave: Wave,
     /// `None` in tests and pictures.
     pub store: Option<Arc<Store>>,
     pub controls: Option<EngineControls>,
+    /// Reaches this window from a thread. `None` in tests and pictures.
+    pub handle: Option<AppHandle<Self>>,
 }
 
 impl Sonor {
@@ -76,23 +75,37 @@ impl Sonor {
             tab: Tab::default(),
             phase: Phase::default(),
             history: History::default(),
-            words_this_week: 0,
+            words: Words::new(store.as_deref()),
+            notes: Notes::new(store.as_deref()),
+            settings: SettingsPage::new(store.as_deref()),
             copied: None,
             notice: None,
-            wave: Wave::new(DOCK_BARS),
+            wave: Wave::new(WAVE_BARS),
             store,
             controls: None,
+            handle: None,
         };
         if let Some(store) = &app.store {
-            let (items, words) = (store.history(), store.words_this_week());
-            app.set_history(items, words);
+            app.history.set(store.history());
         }
         app
     }
 
-    pub fn set_history(&mut self, items: Vec<HistoryItem>, words_this_week: u64) {
-        self.history.set(items);
-        self.words_this_week = words_this_week;
+    /// Change saved data away from the window's thread. `problem` is shown if it fails.
+    pub fn save<E: std::fmt::Display>(
+        &self,
+        problem: &'static str,
+        change: impl FnOnce(&Store) -> Result<(), E> + Send + 'static,
+    ) {
+        let (Some(store), handle) = (self.store.clone(), self.handle.clone()) else { return };
+        std::thread::spawn(move || {
+            if let Err(error) = change(&store) {
+                eprintln!("[sonor] {problem} {error}");
+                if let Some(handle) = handle {
+                    handle.update(move |app, tx| app.show_notice(problem.into(), tx));
+                }
+            }
+        });
     }
 
     /// Copy `text` and let the control named `id` say so for a moment.
@@ -140,125 +153,118 @@ pub fn poll(app: &mut Sonor, clock: f64, _: &mut Tx) -> bool {
     app.expire(clock)
 }
 
+/// Keys no field or button used.
+pub fn on_key(app: &mut Sonor, event: &KeyEvent, tx: &mut Tx) -> bool {
+    match app.tab {
+        Tab::History => screens::history::on_key(app, event, tx),
+        Tab::Words => screens::words::on_key(app, event, tx),
+        Tab::Notes => screens::notes::on_key(app, event, tx),
+        Tab::Settings => screens::settings::on_key(app, event, tx),
+    }
+}
+
 pub fn view(app: &Sonor, cx: &mut Cx<Sonor>) -> El {
     let t = Theme::of(cx);
-    let screen = match app.tab {
-        Tab::History => crate::screens::history::view(app, &t),
-        Tab::Words => crate::screens::words::view(app, &t),
-        Tab::Notes => crate::screens::notes::view(app, &t),
-        Tab::Settings => crate::screens::settings::view(app, &t),
+    let (screen, actions) = match app.tab {
+        Tab::History => (screens::history::view(app, &t), screens::history::actions(app, &t)),
+        Tab::Words => (screens::words::view(app, &t), screens::words::actions(app, &t)),
+        Tab::Notes => (screens::notes::view(app, &t), screens::notes::actions(app, &t)),
+        Tab::Settings => (screens::settings::view(app, &t), screens::settings::actions(app, &t)),
     };
+    let sheen = Color::WHITE;
     col()
         .key("window")
         .w_full()
         .h_full()
-        .fill(t.bg)
+        .fill(t.glass)
+        // Light that falls on the glass from the top left.
+        .linear_gradient(2.45, [(0.0, sheen.alpha(0.085)), (0.42, sheen.alpha(0.0)), (1.0, sheen.alpha(0.03))])
         .child(header(app, &t))
+        .child(parts::line(&t))
         .child(col().key(app.tab.label()).w_full().grow(1.0).min_h(0.0).child(screen))
-        .child(dock(app, &t))
+        .child(parts::line(&t))
+        .child(dock(app, actions, &t))
 }
 
 fn header(app: &Sonor, t: &Theme) -> El {
     let tabs = Tab::ALL.into_iter().map(|tab| {
         let active = tab == app.tab;
-        let (font, color) = if active { (theme::TAB_ACTIVE, t.ink) } else { (theme::BODY_MEDIUM, t.soft) };
-        let button = row()
-            .key(tab.label())
-            .h(40.0)
+        let button = parts::button(tab.label(), tab.label(), t)
+            .h(32.0)
             .px(12.0)
-            .radius(6.0)
+            .radius(8.0)
             .center()
             .no_window_drag()
-            .role("button")
-            .label(tab.label())
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 0.0, t.signal)
-            .hover_fill(t.field)
             .on_press(move |app: &mut Sonor| app.tab = tab)
-            .child(text(tab.label()).font(font).color(color));
-        if active { button.current(Current::Page) } else { button }
+            .child(text(tab.label()).font(theme::MEDIUM).color(if active { t.ink } else { t.soft }));
+        if active { button.fill(t.selected).current(Current::Page) } else { button.hover_fill(t.hover) }
     });
     row()
         .key("header")
         .w_full()
-        .h(56.0)
-        .pl(28.0)
+        .h(theme::HEADER)
+        .shrink_by(0.0)
+        .pl(16.0)
         .pr(8.0)
-        .gap(28.0)
+        .gap(18.0)
         .center_y()
         .window_drag()
-        .child(text("Sonor").font(theme::BRAND).color(t.ink))
-        .child(row().key("tabs").gap(4.0).grow(1.0).children(tabs))
-        .child(
-            row()
-                .key("controls")
-                .child(window_button("minimize", "Minimize", &MINIMIZE, t).on_press(|_: &mut Sonor, tx: &mut Tx| tx.minimize()))
-                .child(window_button("close", "Close", &CLOSE, t).on_press(|_: &mut Sonor, tx: &mut Tx| tx.close_window())),
-        )
+        .child(icon(&icons::LOGO, 22.0).color(t.ink).label("Sonor"))
+        .child(row().key("tabs").gap(2.0).grow(1.0).children(tabs))
+        .child(window_button("minimize", "Minimize", &icons::MINIMIZE, t).on_press(|_: &mut Sonor, tx: &mut Tx| tx.minimize()))
+        .child(window_button("close", "Close", &icons::CLOSE, t).on_press(|_: &mut Sonor, tx: &mut Tx| tx.close_window()))
 }
 
 fn window_button(key: &'static str, label: &'static str, image: &'static Icon, t: &Theme) -> El {
-    row()
-        .key(key)
-        .size(44.0, 40.0)
-        .radius(6.0)
+    parts::button(key, label, t)
+        .size(38.0, 32.0)
+        .ml(-16.0)
+        .radius(8.0)
         .center()
         .no_window_drag()
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 0.0, t.signal)
-        .hover_fill(t.field)
-        .child(icon(image, 12.0).color(t.ink))
+        .hover_fill(t.selected)
+        .child(icon(image, 17.0).color(t.soft))
 }
 
-fn dock(app: &Sonor, t: &Theme) -> El {
-    let listening = app.phase == Phase::Listening;
-    let (fill, ink): (Color, Color) = if listening { (t.signal, t.on_signal) } else { (t.side, t.ink) };
-    let label = match (&app.notice, app.phase) {
-        (_, Phase::Listening) => "Listening. Let go to finish.",
-        (_, Phase::Writing) => "Writing it down",
-        (Some((message, _)), Phase::Idle) => message,
-        (None, Phase::Idle) => "Hold Ctrl + Alt and talk",
+/// How to talk on the left, what you can do on this page on the right.
+fn dock(app: &Sonor, actions: Vec<El>, t: &Theme) -> El {
+    let say = |words: &str, color| text(words.to_string()).font(theme::BODY).color(color).truncate();
+    let hint = match (&app.notice, app.phase) {
+        (_, Phase::Listening) => vec![app.wave.view(20.0, 12, t.live), say("Let go to finish", t.ink)],
+        (_, Phase::Writing) => vec![say("Writing it down", t.ink)],
+        (Some((message, _)), Phase::Idle) => vec![say(message, t.ink)],
+        (None, Phase::Idle) => vec![
+            icon(&icons::MIC, 17.0).color(t.soft),
+            say("Hold", t.soft),
+            row().gap(4.0).child(parts::keycap("Ctrl", t)).child(parts::keycap("Alt", t)),
+            say("and talk", t.soft),
+        ],
     };
-    let side = if listening {
-        app.wave.view(48.0, ink)
-    } else {
-        let words = app.words_this_week;
-        let unit = if words == 1 { "word" } else { "words" };
-        text(format!("{} {unit} this week", thousands(words))).key("week").font(theme::BODY).color(t.soft)
-    };
+    let talk = parts::button("talk", "Hold to talk", t)
+        .shrink()
+        .min_w(0.0)
+        .h(34.0)
+        .px(8.0)
+        .gap(9.0)
+        .radius(8.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .on_press(|_: &mut Sonor| {})
+        .on_pressing_change(|app: &mut Sonor, down, tx: &mut Tx| app.hold(down, tx))
+        .children(hint);
+    let actions = if app.phase == Phase::Listening { Vec::new() } else { actions };
     row()
         .key("dock")
         .w_full()
-        .h(76.0)
-        .px(theme::SIDE)
-        .gap(32.0)
+        .h(theme::DOCK)
+        .shrink_by(0.0)
+        .px(8.0)
+        .gap(16.0)
         .center_y()
-        .fill(fill)
-        .role("button")
-        .label("Hold to talk")
-        .focusable(true)
-        .focus_ring(2.0, -4.0, t.ink)
-        .on_press(|_: &mut Sonor| {})
-        .on_pressing_change(|app: &mut Sonor, down, tx: &mut Tx| app.hold(down, tx))
-        .child(el().grow(1.0).min_w(0.0).child(text(label).key("dock-label").font(theme::LEAD).color(ink).truncate()))
-        .child(side)
-}
-
-/// 1284 becomes "1,284".
-fn thousands(number: u64) -> String {
-    let digits = number.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
+        .justify_between()
+        .fill(Color::WHITE.alpha(0.03))
+        .child(talk)
+        .child(row().key("actions").shrink_by(0.0).gap(4.0).center_y().children(actions))
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use super::*;
 use rune::{Env, Runtime};
+use sonor_core::HistoryItem;
 
 fn item(text: &str, minutes_ago: u64) -> HistoryItem {
     HistoryItem {
@@ -12,6 +13,7 @@ fn item(text: &str, minutes_ago: u64) -> HistoryItem {
 
 fn window(app: Sonor) -> Runtime<Sonor> {
     let mut rt = Runtime::new(app, view, theme::WINDOW, Env { system_dark: false, scale: 1.0 });
+    rt.on_key = Some(on_key);
     rt.frame(0.0);
     rt
 }
@@ -23,22 +25,23 @@ fn press(rt: &mut Runtime<Sonor>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
+fn key(rt: &mut Runtime<Sonor>, key: rune::Key) {
+    rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+}
+
 #[test]
-fn the_dock_stays_at_the_bottom_however_long_the_history_is() {
+fn a_long_history_scrolls_inside_the_window() {
     let long = "A very long dictation that goes on and on. ".repeat(60);
-    let items = (0..300).map(|i| item(&long, i)).collect();
     let mut app = Sonor::new(None);
-    app.set_history(items, 1284);
+    app.history.set((0..300).map(|i| item(&long, i)).collect());
     let rt = window(app);
     let [_, y, _, h] = rt.presented("dock").unwrap().0;
-    assert_eq!((y + h, h), (theme::WINDOW.1, 76.0));
-    let [_, _, _, list] = rt.presented("list").unwrap().0;
-    assert!(list > 100.0, "the list keeps room under a long headline, got {list}");
-    for key in ["latest-text", "said"] {
-        let [x, _, w, h] = rt.presented(key).unwrap().0;
-        assert!(x + w <= theme::WINDOW.0 - theme::SIDE + 0.5, "{key} stays inside the window");
-        assert!(h > 60.0, "{key} wraps, got {h} high");
-    }
+    assert_eq!((y + h, h), (theme::WINDOW.1, theme::DOCK));
+    let [_, y, w, h] = rt.presented("list").unwrap().0;
+    assert!(w <= theme::LIST && y + h <= theme::WINDOW.1 - theme::DOCK, "the list ends above the bar");
+    let [x, _, w, h] = rt.presented("said-text").unwrap().0;
+    assert!(x + w <= theme::WINDOW.0 - theme::PAD + 0.5 && h > 100.0, "the text wraps inside the window");
 }
 
 #[test]
@@ -53,17 +56,54 @@ fn every_tab_opens() {
 #[test]
 fn copy_says_so_for_a_moment() {
     let mut app = Sonor::new(None);
-    app.set_history(vec![item("Hello there", 1)], 2);
+    app.history.set(vec![item("Hello there", 1)]);
     let mut rt = window(app);
-    press(&mut rt, "copy-latest");
-    assert!(rt.state.is_copied("latest"));
+    press(&mut rt, "copy");
+    assert!(rt.state.is_copied("history"));
     let until = rt.state.copied.as_ref().unwrap().1;
     assert!(!rt.state.expire(until - 0.1));
     assert!(rt.state.expire(until));
-    assert!(!rt.state.is_copied("latest"));
+    assert!(!rt.state.is_copied("history"));
 }
 
 #[test]
-fn large_numbers_get_commas() {
-    assert_eq!([0, 999, 1284, 1_234_567].map(thousands), ["0", "999", "1,284", "1,234,567"]);
+fn delete_asks_first() {
+    let mut app = Sonor::new(None);
+    app.history.set(vec![item("First", 1), item("Second", 2)]);
+    let mut rt = window(app);
+    press(&mut rt, "delete");
+    assert!(rt.find("said-1").is_some(), "one press deletes nothing");
+    press(&mut rt, "delete");
+    assert!(rt.find("said-0").is_some() && rt.find("said-1").is_none(), "the second press deletes one");
+}
+
+#[test]
+fn the_keyboard_moves_copies_and_deletes() {
+    let mut app = Sonor::new(None);
+    app.history.set(vec![item("First", 1), item("Second", 2), item("Third", 3)]);
+    let mut rt = window(app);
+    let shown = |rt: &mut Runtime<Sonor>| rt.state.is_copied("history");
+    key(&mut rt, rune::Key::Down);
+    key(&mut rt, rune::Key::Enter);
+    assert!(shown(&mut rt), "Enter copies");
+    key(&mut rt, rune::Key::Delete);
+    key(&mut rt, rune::Key::Delete);
+    assert!(rt.find("said-1").is_some() && rt.find("said-2").is_none(), "Delete twice removes one");
+
+    // A clicked row must not take Enter or the arrows for itself.
+    press(&mut rt, "said-0");
+    key(&mut rt, rune::Key::Down);
+    key(&mut rt, rune::Key::Enter);
+    key(&mut rt, rune::Key::Delete);
+    key(&mut rt, rune::Key::Delete);
+    assert!(rt.find("said-0").is_some() && rt.find("said-1").is_none(), "Third is gone");
+    assert_eq!(rt.state.history.shown(), Some("First"));
+
+    // The arrows also work while the search field has the keyboard.
+    press(&mut rt, "search-field");
+    rt.state.history.set(vec![item("Fish", 1), item("Lunch", 2), item("Fork", 3)]);
+    key(&mut rt, rune::Key::Text("f".into()));
+    assert!(rt.find("said-1").is_none(), "Lunch has no f");
+    key(&mut rt, rune::Key::Down);
+    assert_eq!(rt.state.history.shown(), Some("Fork"));
 }

@@ -10,11 +10,12 @@ use rune::{
 };
 
 use crate::app::Sonor;
+use crate::theme::Theme;
 use crate::wave::Wave;
 
 const SIZE: (f32, f32) = (520.0, 88.0);
-const BARS: usize = 34;
-const LABEL: TextStyle = TextStyle::new(16.0, 600.0).lh(22.0);
+const BARS: usize = 14;
+const LABEL: TextStyle = TextStyle::new(14.0, 500.0).lh(20.0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum BarView {
@@ -73,18 +74,22 @@ pub fn install(app: &mut App<Sonor>) -> (OverlayHandle<Bar>, Wave) {
 }
 
 fn view(bar: &Bar, _: &mut Cx<Bar>) -> El {
-    // The bar sits on other apps, so it looks the same in light and dark.
-    let ink = Color::srgb(0x14161c);
-    let signal = Color::srgb(0xc9301c);
+    let theme = Theme::new(false);
     let white = Color::WHITE;
+    let label = |label: String| text(label).key("label").font(LABEL).color(theme.ink).truncate();
 
-    let pill = row().key("pill").hit().center().shadow(6.0, 20.0, ink.alpha(0.22)).motion(motion::SNAPPY);
+    let pill = row()
+        .key("pill")
+        .hit()
+        .center()
+        .fill(theme.glass.alpha(0.94))
+        .border(1.0, white.alpha(0.17))
+        .shadow(6.0, 20.0, Color::BLACK.alpha(0.35))
+        .motion(motion::SNAPPY);
     let pill = match &bar.view {
         BarView::Ready => pill
             .size(72.0, 8.0)
             .radius(4.0)
-            .fill(ink)
-            .border(1.0, white.alpha(0.35))
             .role("button")
             .label("Open Sonor")
             .on_press(|bar: &mut Bar| {
@@ -93,11 +98,10 @@ fn view(bar: &Bar, _: &mut Cx<Bar>) -> El {
                 }
             }),
         BarView::Listening => {
-            pill.h(56.0).px(20.0).radius(12.0).fill(signal).label("Listening").child(bar.wave.view(36.0, white))
+            let wave = bar.wave.view(22.0, BARS, theme.live);
+            pill.h(38.0).px(16.0).gap(11.0).radius(19.0).label("Listening").child(wave).child(label("Listening".into()))
         }
-        other => pill.h(48.0).px(20.0).max_w(SIZE.0 - 40.0).radius(12.0).fill(ink).children(
-            other.label().map(|label| text(label).key("label").font(LABEL).color(white).truncate()),
-        ),
+        other => pill.h(38.0).px(16.0).max_w(SIZE.0 - 40.0).radius(19.0).children(other.label().map(label)),
     };
     el().w_full().h_full().pb(20.0).justify_center().items_end().child(pill)
 }

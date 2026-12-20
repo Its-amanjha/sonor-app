@@ -33,8 +33,10 @@ impl Wave {
         }
     }
 
-    pub fn view(&self, height: f32, color: Color) -> El {
-        row().key("wave").h(height).gap(BAR).center_y().children(self.0.iter().enumerate().map(|(i, bar)| {
+    /// The newest `bars` levels.
+    pub fn view(&self, height: f32, bars: usize, color: Color) -> El {
+        let skip = self.0.len().saturating_sub(bars);
+        row().key("wave").h(height).gap(BAR).center_y().children(self.0.iter().skip(skip).enumerate().map(|(i, bar)| {
             el().key(format!("bar-{i}")).size(BAR, height).radius(BAR / 2.0).fill(color).live_h_frac(bar)
         }))
     }

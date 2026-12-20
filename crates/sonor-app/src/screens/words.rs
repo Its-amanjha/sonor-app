@@ -1,8 +1,29 @@
-use rune::{El, col, text};
+use rune::{El, KeyEvent, Tx, row, text};
 
 use crate::app::Sonor;
+use crate::backend::Store;
 use crate::theme::{self, Theme};
 
+#[derive(Default)]
+pub struct Words;
+
+impl Words {
+    /// `store` is `None` in tests and pictures.
+    pub fn new(_store: Option<&Store>) -> Self {
+        Self
+    }
+}
+
 pub fn view(_: &Sonor, t: &Theme) -> El {
-    col().w_full().px(theme::SIDE).pt(12.0).child(text("Your words").font(theme::H1).color(t.ink))
+    row().w_full().h_full().center().child(text("This page is being built.").font(theme::BODY).color(t.soft))
+}
+
+/// Buttons for the right end of the bar at the bottom.
+pub fn actions(_: &Sonor, _: &Theme) -> Vec<El> {
+    Vec::new()
+}
+
+/// Keys no field used. True when this page used the key.
+pub fn on_key(_: &mut Sonor, _: &KeyEvent, _: &mut Tx) -> bool {
+    false
 }

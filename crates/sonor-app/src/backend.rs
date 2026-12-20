@@ -18,7 +18,6 @@ use sonor_platform::{DictationEngine, EngineControls, LocalLlmCleaner};
 const MAX_LLM_WORDS: usize = 40;
 /// Covers loading the model as well as one cleanup.
 const LLM_TIMEOUT: Duration = Duration::from_secs(10);
-const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// What the engine tells the screen. Called from the engine's event thread.
 pub trait Ui: Send + 'static {
@@ -27,7 +26,7 @@ pub trait Ui: Send + 'static {
     fn writing(&self);
     fn idle(&self);
     /// New text was saved to the history.
-    fn completed(&self, words: u32);
+    fn completed(&self, words: u32, text: String, app: Option<String>);
     fn failed(&self, message: String);
 }
 
@@ -85,9 +84,77 @@ impl Store {
         lock(&self.stats).history(usize::MAX)
     }
 
-    pub fn words_this_week(&self) -> u64 {
-        let since = unix_now().saturating_sub(WEEK_SECS);
-        lock(&self.stats).sessions.iter().filter(|s| s.ts_unix >= since).map(|s| u64::from(s.words)).sum()
+    /// Words said on each of the last seven days on this PC's clock. Today is last.
+    #[allow(dead_code)] // Settings shows it.
+    pub fn words_by_day(&self) -> [u32; 7] {
+        let now = unix_now() as i64;
+        let day = |ts: i64| (ts + i64::from(rune::LocalTime::at(ts * 1000).offset)).div_euclid(86_400);
+        let mut days = [0; 7];
+        for session in &lock(&self.stats).sessions {
+            if let Ok(ago @ 0..=6) = usize::try_from(day(now) - day(session.ts_unix as i64)) {
+                days[6 - ago] += session.words;
+            }
+        }
+        days
+    }
+
+    /// Removes the text of one dictation. Its word count stays in the stats.
+    pub fn delete_history(&self, ts_unix: u64, text: &str) -> std::io::Result<()> {
+        let mut stats = lock(&self.stats);
+        let Some(session) = stats.sessions.iter_mut().rev().find(|s| s.ts_unix == ts_unix && s.text == text) else {
+            return Ok(());
+        };
+        session.text.clear();
+        session.app = None;
+        stats.save(&self.dir.join("stats.json"))
+    }
+
+    /// Removes the text of every dictation, in damaged-file copies too.
+    #[allow(dead_code)] // Settings uses it.
+    pub fn clear_history(&self) -> std::io::Result<()> {
+        let path = self.dir.join("stats.json");
+        let mut store = lock(&self.stats);
+        store.clear_history();
+        store.save(&path)?;
+        stats::clear_history_files(&path).map(drop)
+    }
+
+    /// Change the settings and save them.
+    #[allow(dead_code)] // Settings uses it.
+    pub fn edit_settings(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+        let mut settings = lock(&self.settings);
+        change(&mut settings);
+        Ok(settings.save(&self.dir.join("settings.json"))?)
+    }
+
+    /// Change the spellings and save them.
+    #[allow(dead_code)] // Words uses it.
+    pub fn edit_dictionary(&self, change: impl FnOnce(&mut DictionaryStore)) -> anyhow::Result<()> {
+        let mut dictionary = lock(&self.dictionary);
+        change(&mut dictionary);
+        Ok(dictionary.save(&self.dir.join("dictionary.json"))?)
+    }
+
+    /// Change the shortcuts and save them.
+    #[allow(dead_code)] // Words uses it.
+    pub fn edit_snippets(&self, change: impl FnOnce(&mut SnippetStore)) -> anyhow::Result<()> {
+        let mut snippets = lock(&self.snippets);
+        change(&mut snippets);
+        Ok(snippets.save(&self.dir.join("snippets.json"))?)
+    }
+
+    /// The text on the Notes page. Empty when nothing was saved.
+    #[allow(dead_code)] // Notes uses it.
+    pub fn note(&self) -> String {
+        std::fs::read_to_string(self.dir.join("note.txt")).unwrap_or_default()
+    }
+
+    /// Writes beside the old note first, so a crash can't leave half a note.
+    #[allow(dead_code)] // Notes uses it.
+    pub fn save_note(&self, text: &str) -> std::io::Result<()> {
+        let new = self.dir.join("note.txt.new");
+        std::fs::write(&new, text)?;
+        std::fs::rename(new, self.dir.join("note.txt"))
     }
 
     fn record(&self, text: &str, duration_secs: f32, app: Option<String>) -> std::io::Result<u32> {
@@ -205,8 +272,8 @@ fn forward(events: Receiver<EngineEvent>, store: &Store, ui: &impl Ui) {
             EngineEvent::BarState(BarState::Done | BarState::Error) => {}
             EngineEvent::BarState(BarState::Idle) => ui.idle(),
             EngineEvent::Level(level) => ui.level(level),
-            EngineEvent::Completed { text, duration_secs, app } => match store.record(&text, duration_secs, app) {
-                Ok(words) => ui.completed(words),
+            EngineEvent::Completed { text, duration_secs, app } => match store.record(&text, duration_secs, app.clone()) {
+                Ok(words) => ui.completed(words, text, app),
                 Err(error) => {
                     eprintln!("[sonor] could not save the history: {error}");
                     ui.failed("Couldn't save this to your history.".into());
@@ -228,7 +295,7 @@ mod tests {
         fn level(&self, _: f32) {}
         fn writing(&self) { self.0.send("writing".into()).unwrap(); }
         fn idle(&self) { self.0.send("idle".into()).unwrap(); }
-        fn completed(&self, words: u32) { self.0.send(format!("completed {words}")).unwrap(); }
+        fn completed(&self, words: u32, text: String, _: Option<String>) { self.0.send(format!("completed {words}: {text}")).unwrap(); }
         fn failed(&self, message: String) { self.0.send(message).unwrap(); }
     }
 
@@ -249,11 +316,17 @@ mod tests {
         drop(tx);
         let (log, seen) = mpsc::channel();
         forward(events, &store, &Log(log));
-        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["listening", "writing", "completed 2", "idle"]);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["listening", "writing", "completed 2: Hello there", "idle"]);
 
         let saved = Store::load_from(dir.clone()).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(saved.history()[0].text, "Hello there");
-        assert_eq!(saved.words_this_week(), 2);
+        assert_eq!(saved.words_by_day()[6], 2);
+
+        saved.delete_history(saved.history()[0].ts_unix, "Hello there").unwrap();
+        saved.save_note("One\nTwo").unwrap();
+        let reopened = Store::load_from(dir.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(reopened.history().is_empty());
+        assert_eq!((reopened.words_by_day()[6], saved.note().as_str()), (2, ""));
     }
 }

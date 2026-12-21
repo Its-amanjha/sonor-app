@@ -13,9 +13,12 @@ use crate::app::Sonor;
 use crate::theme::Theme;
 use crate::wave::Wave;
 
-const SIZE: (f32, f32) = (520.0, 88.0);
-const BARS: usize = 14;
-const LABEL: TextStyle = TextStyle::new(14.0, 500.0).lh(20.0);
+const SIZE: (f32, f32) = (420.0, 48.0);
+/// The thin line while nothing happens.
+const IDLE: (f32, f32) = (40.0, 5.0);
+const HEIGHT: f32 = 24.0;
+const BARS: usize = 11;
+const LABEL: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum BarView {
@@ -40,9 +43,9 @@ impl BarView {
     fn label(&self) -> Option<String> {
         match self {
             Self::Ready | Self::Listening => None,
-            Self::Writing => Some("Writing it down".into()),
-            Self::Done(1) => Some("Pasted 1 word".into()),
-            Self::Done(words) => Some(format!("Pasted {words} words")),
+            Self::Writing => Some("Writing".into()),
+            Self::Done(1) => Some("1 word".into()),
+            Self::Done(words) => Some(format!("{words} words")),
             Self::Problem(message) => Some(message.clone()),
         }
     }
@@ -82,14 +85,14 @@ fn view(bar: &Bar, _: &mut Cx<Bar>) -> El {
         .key("pill")
         .hit()
         .center()
-        .fill(theme.glass.alpha(0.94))
-        .border(1.0, white.alpha(0.17))
-        .shadow(6.0, 20.0, Color::BLACK.alpha(0.35))
+        .fill(Color::srgb(0x08080a).alpha(0.96))
+        .border(1.0, white.alpha(0.12))
+        .shadow(2.0, 8.0, Color::BLACK.alpha(0.35))
         .motion(motion::SNAPPY);
     let pill = match &bar.view {
         BarView::Ready => pill
-            .size(72.0, 8.0)
-            .radius(4.0)
+            .size(IDLE.0, IDLE.1)
+            .radius(IDLE.1 / 2.0)
             .role("button")
             .label("Open Sonor")
             .on_press(|bar: &mut Bar| {
@@ -98,12 +101,32 @@ fn view(bar: &Bar, _: &mut Cx<Bar>) -> El {
                 }
             }),
         BarView::Listening => {
-            let wave = bar.wave.view(22.0, BARS, theme.live);
-            pill.h(38.0).px(16.0).gap(11.0).radius(19.0).label("Listening").child(wave).child(label("Listening".into()))
+            let wave = bar.wave.view_with(14.0, BARS, 2.0, theme.live);
+            pill.h(HEIGHT).px(11.0).radius(HEIGHT / 2.0).label("Listening").child(wave)
         }
-        other => pill.h(38.0).px(16.0).max_w(SIZE.0 - 40.0).radius(19.0).children(other.label().map(label)),
+        other => pill.h(HEIGHT).px(11.0).max_w(SIZE.0 - 20.0).radius(HEIGHT / 2.0).children(other.label().map(label)),
     };
-    el().w_full().h_full().pb(20.0).justify_center().items_end().child(pill)
+    el().w_full().h_full().pb(10.0).justify_center().items_end().child(pill)
+}
+
+/// Pictures of the bar: set `SONOR_BAR=1` and use `--snap` with one of these scenes.
+#[cfg(debug_assertions)]
+pub fn pictures() -> rune::AppSpec<Bar> {
+    rune::AppSpec {
+        scenes: &[
+            ("ready", |_| {}),
+            ("listening", |bar| {
+                bar.view = BarView::Listening;
+                [0.3, 0.7, 0.45, 0.9, 1.0, 0.6, 0.8, 0.35, 0.65, 0.4, 0.2].map(|level| bar.wave.push(level));
+            }),
+            ("writing", |bar| bar.view = BarView::Writing),
+            ("done", |bar| bar.view = BarView::Done(9)),
+            ("problem", |bar| bar.view = BarView::Problem("No microphone found. Plug one in and try again.".into())),
+        ],
+        fonts: &[include_bytes!("../fonts/Geist.ttf")],
+        families: ("Geist", "ui-monospace"),
+        ..rune::AppSpec::new("Sonor bar", SIZE, || Bar::new(None), view)
+    }
 }
 
 #[cfg(test)]
@@ -121,7 +144,8 @@ mod tests {
 
     #[test]
     fn every_state_fits_inside_the_overlay() {
-        assert_eq!(width(BarView::Ready), 72.0);
+        assert_eq!(width(BarView::Ready), IDLE.0);
+        assert!(width(BarView::Listening) < 70.0, "the bar stays small while you talk");
         for state in [
             BarView::Listening,
             BarView::Writing,
@@ -129,13 +153,13 @@ mod tests {
             BarView::Problem("Could not start the microphone because another app is using it right now, sorry".into()),
         ] {
             let width = width(state.clone());
-            assert!(width > 72.0 && width <= SIZE.0 - 40.0, "{state:?} is {width} wide");
+            assert!(width > IDLE.0 && width <= SIZE.0 - 20.0, "{state:?} is {width} wide");
         }
     }
 
     #[test]
     fn one_word_is_singular() {
-        assert_eq!(BarView::Done(1).label().unwrap(), "Pasted 1 word");
-        assert_eq!(BarView::Done(9).label().unwrap(), "Pasted 9 words");
+        assert_eq!(BarView::Done(1).label().unwrap(), "1 word");
+        assert_eq!(BarView::Done(9).label().unwrap(), "9 words");
     }
 }

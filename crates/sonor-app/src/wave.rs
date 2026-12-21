@@ -35,9 +35,14 @@ impl Wave {
 
     /// The newest `bars` levels.
     pub fn view(&self, height: f32, bars: usize, color: Color) -> El {
+        self.view_with(height, bars, BAR, color)
+    }
+
+    /// Like [`Wave::view`], with bars and gaps `thick` points wide.
+    pub fn view_with(&self, height: f32, bars: usize, thick: f32, color: Color) -> El {
         let skip = self.0.len().saturating_sub(bars);
-        row().key("wave").h(height).gap(BAR).center_y().children(self.0.iter().skip(skip).enumerate().map(|(i, bar)| {
-            el().key(format!("bar-{i}")).size(BAR, height).radius(BAR / 2.0).fill(color).live_h_frac(bar)
+        row().key("wave").h(height).gap(thick).center_y().children(self.0.iter().skip(skip).enumerate().map(|(i, bar)| {
+            el().key(format!("bar-{i}")).size(thick, height).radius(thick / 2.0).fill(color).live_h_frac(bar)
         }))
     }
 }

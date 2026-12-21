@@ -82,6 +82,10 @@ fn is_headless() -> bool {
 
 fn main() {
     if is_headless() {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("SONOR_BAR").is_some() {
+            return rune::run(bar::pictures());
+        }
         rune::run(spec());
         return;
     }

@@ -41,7 +41,19 @@ fn spec() -> AppSpec<Sonor> {
                 sample(s);
                 s.phase = Phase::Writing;
             }),
-            ("words", |s| s.tab = Tab::Words),
+            ("words", |s| {
+                s.tab = Tab::Words;
+                s.words.sample_spelling();
+            }),
+            ("words-empty", |s| s.tab = Tab::Words),
+            ("words-shortcuts", |s| {
+                s.tab = Tab::Words;
+                s.words.sample_shortcuts(false);
+            }),
+            ("words-shortcuts-off", |s| {
+                s.tab = Tab::Words;
+                s.words.sample_shortcuts(true);
+            }),
             ("notes", |s| s.tab = Tab::Notes),
             ("settings", |s| s.tab = Tab::Settings),
         ],

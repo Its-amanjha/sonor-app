@@ -42,8 +42,51 @@ fn spec() -> AppSpec<Sonor> {
                 s.phase = Phase::Writing;
             }),
             ("words", |s| s.tab = Tab::Words),
-            ("notes", |s| s.tab = Tab::Notes),
+            ("notes", |s| {
+                s.tab = Tab::Notes;
+                s.notes.preload(
+                    "Things to say in the call\n\nThe new speech model is faster and makes fewer mistakes.\nAsk who can test it with a different microphone.",
+                );
+            }),
+            ("notes-empty", |s| s.tab = Tab::Notes),
+            ("notes-listening", |s| {
+                s.tab = Tab::Notes;
+                s.notes.preload(
+                    "Things to say in the call\n\nThe new speech model is faster and makes fewer mistakes.\nAsk who can test it with a different microphone.",
+                );
+                s.phase = Phase::Listening;
+                (0..46).for_each(|i| s.wave.push((i as f32 * 0.9).sin().abs() * (i as f32 * 0.23).sin().abs()));
+            }),
+            ("notes-clear", |s| {
+                s.tab = Tab::Notes;
+                s.notes.preload(
+                    "Things to say in the call\n\nThe new speech model is faster and makes fewer mistakes.\nAsk who can test it with a different microphone.",
+                );
+                s.notes.ask_clear();
+            }),
             ("settings", |s| s.tab = Tab::Settings),
+            ("settings-cleanup", |s| {
+                s.tab = Tab::Settings;
+                s.settings.open(screens::settings::Category::Cleanup);
+            }),
+            ("settings-week", |s| {
+                s.tab = Tab::Settings;
+                s.settings.open(screens::settings::Category::Week);
+                s.settings.set_week([120, 210, 95, 260, 180, 305, 114]);
+            }),
+            ("settings-week-empty", |s| {
+                s.tab = Tab::Settings;
+                s.settings.open(screens::settings::Category::Week);
+            }),
+            ("settings-general", |s| {
+                s.tab = Tab::Settings;
+                s.settings.open(screens::settings::Category::General);
+            }),
+            ("settings-delete", |s| {
+                s.tab = Tab::Settings;
+                s.settings.open(screens::settings::Category::General);
+                s.settings.ask_delete();
+            }),
         ],
         fonts: &[include_bytes!("../fonts/Geist.ttf")],
         families: ("Geist", "ui-monospace"),
@@ -212,13 +255,16 @@ impl Ui for Screen {
     }
 
     fn completed(&self, words: u32, text: String, app: Option<String>) {
-        let items = self.store.history();
+        let (items, week) = (self.store.history(), self.store.words_by_day());
         // Sonor's own window gets no paste, so the open page takes the text itself.
         let here = app.is_some_and(|app| icons::app_name(&app) == "Sonor");
-        self.app.update(move |s, _| {
+        self.app.update(move |s, tx| {
             s.history.set(items);
+            s.settings.set_week(week);
             if here && s.tab == Tab::Notes {
                 screens::notes::dictated(s, &text);
+                // The page showed the wave, so the text needs the keyboard back.
+                tx.focus_when_shown("note", false);
             }
             s.phase = Phase::Idle;
         });

@@ -146,7 +146,7 @@ impl Store {
     /// The text on the Notes page. Empty when nothing was saved.
     #[allow(dead_code)] // Notes uses it.
     pub fn note(&self) -> String {
-        std::fs::read_to_string(self.dir.join("note.txt")).unwrap_or_default()
+        sonor_core::settings::read_text_with_retry(&self.dir.join("note.txt")).unwrap_or_default()
     }
 
     /// Writes beside the old note first, so a crash can't leave half a note.

@@ -107,3 +107,40 @@ fn the_keyboard_moves_copies_and_deletes() {
     key(&mut rt, rune::Key::Down);
     assert_eq!(rt.state.history.shown(), Some("Fork"));
 }
+
+#[test]
+fn a_waiting_delete_is_forgotten_on_another_page() {
+    let mut app = Sonor::new(None);
+    app.history.set(vec![item("First", 1), item("Second", 2)]);
+    let mut rt = window(app);
+    for (page, delete) in [("History", "delete"), ("Settings", "delete-history")] {
+        press(&mut rt, page);
+        if page == "Settings" {
+            press(&mut rt, "category-general");
+        }
+        press(&mut rt, delete);
+        press(&mut rt, "Notes");
+        press(&mut rt, page);
+        press(&mut rt, delete);
+        assert_eq!(rt.state.history.shown(), Some("First"), "{page}: this press only asks");
+    }
+}
+
+#[test]
+fn saves_land_in_the_order_they_were_made() {
+    let dir = std::env::temp_dir().join(format!("sonor-save-order-{}", std::process::id()));
+    let app = Sonor::new(Some(Arc::new(Store::load_from(dir.clone()).unwrap())));
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (done, finished) = mpsc::channel();
+    for i in 0..20u64 {
+        let (order, done) = (order.clone(), done.clone());
+        app.save("", move |_| {
+            std::thread::sleep(Duration::from_millis(20 - i));
+            order.lock().unwrap().push(i);
+            done.send(()).map_err(|error| error.to_string())
+        });
+    }
+    (0..20).for_each(|_| finished.recv_timeout(Duration::from_secs(5)).unwrap());
+    assert_eq!(*order.lock().unwrap(), (0..20).collect::<Vec<_>>());
+    std::fs::remove_dir_all(dir).unwrap();
+}

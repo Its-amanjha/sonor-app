@@ -117,7 +117,7 @@ pub fn pictures() -> rune::AppSpec<Bar> {
             ("ready", |_| {}),
             ("listening", |bar| {
                 bar.view = BarView::Listening;
-                [0.3, 0.7, 0.45, 0.9, 1.0, 0.6, 0.8, 0.35, 0.65, 0.4, 0.2].map(|level| bar.wave.push(level));
+                [0.3, 0.7, 0.45, 0.9, 1.0, 0.6, 0.8, 0.35, 0.65, 0.4, 0.2].into_iter().for_each(|level| bar.wave.push(level));
             }),
             ("writing", |bar| bar.view = BarView::Writing),
             ("done", |bar| bar.view = BarView::Done(9)),

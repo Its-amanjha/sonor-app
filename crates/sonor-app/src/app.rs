@@ -1,6 +1,6 @@
 //! The window: pages at the top, one page in the middle, and the bar at the bottom.
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use rune::{AppHandle, Color, Current, Cx, El, Icon, KeyEvent, LiveRegion, Tx, WakeKey, col, icon, row, text};
@@ -50,6 +50,8 @@ pub enum Phase {
     Writing,
 }
 
+type Save = Box<dyn FnOnce(&Store) + Send>;
+
 pub struct Sonor {
     pub tab: Tab,
     pub phase: Phase,
@@ -64,6 +66,8 @@ pub struct Sonor {
     pub wave: Wave,
     /// `None` in tests and pictures.
     pub store: Option<Arc<Store>>,
+    /// Saves run one after another on their own thread, so the last change always wins.
+    saves: Option<mpsc::Sender<Save>>,
     pub controls: Option<EngineControls>,
     /// Reaches this window from a thread. `None` in tests and pictures.
     pub handle: Option<AppHandle<Self>>,
@@ -81,6 +85,7 @@ impl Sonor {
             copied: None,
             notice: None,
             wave: Wave::new(WAVE_BARS),
+            saves: store.clone().map(save_thread),
             store,
             controls: None,
             handle: None,
@@ -97,15 +102,25 @@ impl Sonor {
         problem: &'static str,
         change: impl FnOnce(&Store) -> Result<(), E> + Send + 'static,
     ) {
-        let (Some(store), handle) = (self.store.clone(), self.handle.clone()) else { return };
-        std::thread::spawn(move || {
-            if let Err(error) = change(&store) {
+        let (Some(saves), handle) = (&self.saves, self.handle.clone()) else { return };
+        let save = move |store: &Store| {
+            if let Err(error) = change(store) {
                 eprintln!("[sonor] {problem} {error}");
                 if let Some(handle) = handle {
                     handle.update(move |app, tx| app.show_notice(problem.into(), tx));
                 }
             }
-        });
+        };
+        if saves.send(Box::new(save)).is_err() {
+            eprintln!("[sonor] the save thread has stopped");
+        }
+    }
+
+    /// Open a page. A "Press again to delete" left on another page is forgotten.
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.history.forget_delete();
+        self.settings.forget_delete();
     }
 
     /// Copy `text` and let the control named `id` say so for a moment.
@@ -147,6 +162,12 @@ impl Sonor {
             self.show_notice("Sonor stopped listening. Close it from the tray and open it again.".into(), tx);
         }
     }
+}
+
+fn save_thread(store: Arc<Store>) -> mpsc::Sender<Save> {
+    let (send, receive) = mpsc::channel::<Save>();
+    std::thread::spawn(move || receive.into_iter().for_each(|save| save(&store)));
+    send
 }
 
 pub fn poll(app: &mut Sonor, clock: f64, _: &mut Tx) -> bool {
@@ -195,7 +216,7 @@ fn header(app: &Sonor, t: &Theme) -> El {
             .radius(8.0)
             .center()
             .no_window_drag()
-            .on_press(move |app: &mut Sonor| app.tab = tab)
+            .on_press(move |app: &mut Sonor| app.open_tab(tab))
             .child(text(tab.label()).font(theme::MEDIUM).color(if active { t.ink } else { t.soft }));
         if active { button.fill(t.selected).current(Current::Page) } else { button.hover_fill(t.hover) }
     });

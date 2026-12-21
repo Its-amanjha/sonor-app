@@ -63,6 +63,10 @@ impl History {
         found.iter().find(|i| **i == self.selected).or(found.first()).copied()
     }
 
+    pub fn forget_delete(&mut self) {
+        self.confirming = false;
+    }
+
     #[cfg(test)]
     pub fn shown(&self) -> Option<&str> {
         self.current().map(|i| self.items[i].text.as_str())

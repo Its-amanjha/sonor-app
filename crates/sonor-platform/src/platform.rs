@@ -6,7 +6,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     thread::{self, JoinHandle},
 };
@@ -24,7 +24,13 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub struct EngineControls(Sender<Command>);
+pub struct EngineControls {
+    commands: Sender<Command>,
+    microphone: Microphone,
+}
+
+/// The chosen microphone. `None` is the Windows default.
+type Microphone = Arc<Mutex<Option<String>>>;
 
 impl EngineControls {
     pub fn start_recording(&self) -> Result<()> {
@@ -35,8 +41,16 @@ impl EngineControls {
         self.set_recording(false)
     }
 
+    /// Used from the next recording on.
+    pub fn set_microphone(&self, name: Option<String>) {
+        *self
+            .microphone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = name;
+    }
+
     fn set_recording(&self, down: bool) -> Result<()> {
-        self.0
+        self.commands
             .send(Command::Hold(Source::Ui, down))
             .map_err(|_| anyhow!("dictation engine has stopped"))
     }
@@ -106,6 +120,8 @@ impl DictationEngine {
         let worker_asr = Arc::clone(&active_asr);
         let (commands, command_rx) = mpsc::channel();
         let worker_commands = commands.clone();
+        let microphone = Microphone::default();
+        let worker_microphone = Arc::clone(&microphone);
         let reset_hook = Arc::new(AtomicBool::new(false));
         let worker_reset = Arc::clone(&reset_hook);
         let (events, event_rx) = mpsc::channel();
@@ -117,6 +133,7 @@ impl DictationEngine {
                 engine::run(
                     WindowsCapture {
                         reset_hook: worker_reset,
+                        microphone: worker_microphone,
                     },
                     WindowsProcessor {
                         peel_root,
@@ -134,14 +151,17 @@ impl DictationEngine {
             })?;
 
         let mut engine = Self {
-            controls: EngineControls(commands),
+            controls: EngineControls {
+                commands,
+                microphone,
+            },
             active_asr,
             stopping,
             worker: Some(worker),
             hook: None,
         };
         engine.hook = Some(KeyboardHook::install(
-            engine.controls.0.clone(),
+            engine.controls.commands.clone(),
             reset_hook,
         )?);
         Ok((engine, event_rx))
@@ -160,7 +180,7 @@ impl DictationEngine {
     fn stop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         drop(self.hook.take());
-        let _ = self.controls.0.send(Command::Shutdown);
+        let _ = self.controls.commands.send(Command::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -175,6 +195,7 @@ impl Drop for DictationEngine {
 
 struct WindowsCapture {
     reset_hook: Arc<AtomicBool>,
+    microphone: Microphone,
 }
 
 impl CaptureBackend for WindowsCapture {
@@ -195,7 +216,12 @@ impl CaptureBackend for WindowsCapture {
     }
 
     fn start(&mut self, events: Sender<EngineEvent>) -> Result<Self::Capture> {
-        sonor_audio::start(move |bars| {
+        let microphone = self
+            .microphone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        sonor_audio::start(microphone, move |bars| {
             if let Some(&level) = bars.last() {
                 let _ = events.send(EngineEvent::Level(level));
             }

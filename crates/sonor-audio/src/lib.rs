@@ -1,4 +1,4 @@
-//! Default microphone capture and resampling for Sonor.
+//! Microphone capture and resampling for Sonor.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Sender};
@@ -88,8 +88,34 @@ impl Drop for CaptureHandle {
     }
 }
 
-/// Open the default input stream and report throttled rolling RMS levels.
-pub fn start<F>(on_bars: F) -> Result<CaptureHandle>
+/// The names of the connected microphones.
+pub fn microphones() -> Result<Vec<String>> {
+    let devices = cpal::default_host()
+        .input_devices()
+        .context("could not list the microphones")?;
+    let mut names: Vec<String> = Vec::new();
+    for name in devices.filter_map(|device| device.name().ok()) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// The microphone called `name`, or the Windows default when it is not connected.
+fn find_device(name: Option<&str>) -> Result<Device> {
+    let host = cpal::default_host();
+    let named = name.and_then(|name| {
+        let mut devices = host.input_devices().ok()?;
+        devices.find(|device| device.name().is_ok_and(|found| found == name))
+    });
+    named
+        .or_else(|| host.default_input_device())
+        .context("no default input device")
+}
+
+/// Open the chosen or default input stream and report throttled rolling RMS levels.
+pub fn start<F>(microphone: Option<String>, on_bars: F) -> Result<CaptureHandle>
 where
     F: Fn(&[f32]) + Send + 'static,
 {
@@ -100,7 +126,7 @@ where
         .name("sonor-microphone".into())
         .spawn(move || {
             let samples = Arc::new(Mutex::new(Vec::new()));
-            let started = open_stream(Arc::clone(&samples), error_tx, on_bars);
+            let started = open_stream(microphone.as_deref(), Arc::clone(&samples), error_tx, on_bars);
             let (stream, sample_rate) = match started {
                 Ok(started) => started,
                 Err(error) => {
@@ -156,6 +182,7 @@ fn finish_capture(
 }
 
 fn open_stream<F>(
+    microphone: Option<&str>,
     samples: Arc<Mutex<Vec<f32>>>,
     error_tx: Sender<Result<()>>,
     on_bars: F,
@@ -163,9 +190,7 @@ fn open_stream<F>(
 where
     F: Fn(&[f32]) + Send + 'static,
 {
-    let device = cpal::default_host()
-        .default_input_device()
-        .context("no default input device")?;
+    let device = find_device(microphone)?;
     let supported = device
         .default_input_config()
         .context("no default input config")?;
@@ -315,6 +340,19 @@ fn low_pass(sample_rate: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens no stream, so nothing is recorded.
+    #[test]
+    #[ignore = "requires a microphone"]
+    fn finds_a_microphone_by_name_and_replaces_a_missing_one() {
+        let names = microphones().unwrap();
+        println!("{names:?}");
+        for name in &names {
+            assert_eq!(find_device(Some(name)).unwrap().name().unwrap(), *name);
+        }
+        let default = find_device(None).unwrap().name().unwrap();
+        assert_eq!(find_device(Some("unplugged")).unwrap().name().unwrap(), default);
+    }
 
     #[test]
     fn stream_failure_retains_already_recorded_samples() {

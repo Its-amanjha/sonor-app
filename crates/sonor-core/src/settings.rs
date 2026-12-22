@@ -52,6 +52,8 @@ pub struct Settings {
     pub openai_base_url: String,
     pub anthropic_model: String,
     pub sound_on_start: bool,
+    /// The name of the chosen microphone. `None` is the Windows default.
+    pub microphone: Option<String>,
     /// Read-only for old files. Never written back to disk.
     #[serde(skip_serializing)]
     pub openai_api_key: Option<String>,
@@ -70,6 +72,7 @@ impl Default for Settings {
             openai_base_url: String::new(),
             anthropic_model: "claude-haiku-4-5".to_string(),
             sound_on_start: true,
+            microphone: None,
             openai_api_key: None,
             model_path: None,
             keep_history: default_true(),

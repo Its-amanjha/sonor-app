@@ -1,20 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod backend;
 mod bar;
+mod chime;
 mod icons;
 mod parts;
 mod screens;
 mod theme;
 mod wave;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rune::{App, AppHandle, AppSpec, ColorScheme, CpuFirst, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowOptions};
 use sonor_core::HistoryItem;
 
 use app::{Phase, Sonor, Tab};
+use autostart::Autostart;
 use backend::{Backend, Store, Ui};
 use bar::{Bar, BarView};
 
@@ -74,6 +77,11 @@ fn spec() -> AppSpec<Sonor> {
             ("settings", |s| {
                 sample(s);
                 s.tab = Tab::Settings;
+            }),
+            ("settings-microphone", |s| {
+                sample(s);
+                s.tab = Tab::Settings;
+                s.settings.show_microphones(vec!["Microphone Array (Realtek Audio)".into(), "Headset (WH-1000XM4)".into()]);
             }),
             ("settings-delete", |s| {
                 sample(s);
@@ -147,8 +155,14 @@ fn main() {
     };
 
     let state = store.clone();
-    let app = App::new(spec())
-        .init(move || Sonor::new(Some(state)))
+    let mut app = App::new(spec())
+        .init(move || {
+            let mut sonor = Sonor::new(Some(state));
+            sonor.settings.use_autostart(Autostart::new());
+            sonor
+        })
+        // Rune would look for its own options here.
+        .args([])
         .titlebar(Titlebar::new(theme::HEADER).controls(false))
         .window_options(WindowOptions::default().resizable(false))
         .centered()
@@ -156,40 +170,33 @@ fn main() {
         .cpu_first(CpuFirst::Only)
         .color_scheme(ColorScheme::Dark)
         .keep_running();
+    if std::env::args().any(|arg| arg == autostart::IN_BACKGROUND) {
+        app = app.windowless();
+    }
+
     let handle = app.handle();
     let opener = handle.clone();
     let bar = Bar::start(move || opener.open())
         .inspect_err(|error| eprintln!("[sonor] no floating bar: {error:#}"))
         .ok();
-    let running: Arc<Mutex<Option<(Backend, Option<Tray>)>>> = Arc::default();
-    let started = running.clone();
-
-    app.on_ready(move |_| {
-        // The window can be made again after it was closed. The engine starts once.
-        let mut started = started.lock().unwrap_or_else(|error| error.into_inner());
-        if started.is_some() {
-            return;
-        }
-        let screen = Screen { app: handle.clone(), bar: bar.clone(), store: store.clone() };
-        match Backend::start(store.clone(), screen.clone()) {
-            Ok(backend) => {
-                let controls = backend.controls();
-                let window = handle.clone();
-                handle.update(move |s, _| {
-                    s.controls = Some(controls);
-                    s.handle = Some(window);
-                });
-                *started = Some((backend, tray(&handle)));
-            }
-            Err(error) => {
-                eprintln!("[sonor] could not start dictation: {error:#}");
-                screen.failed("Couldn't start dictation. Close Sonor and open it again.".into());
-            }
-        }
-    })
-    .run();
-    // Releases the keyboard hook.
-    drop(running.lock().unwrap_or_else(|error| error.into_inner()).take());
+    // Dictation doesn't wait for the window, which may never open.
+    let screen = Screen { app: handle.clone(), bar, store: store.clone() };
+    let backend = Backend::start(store, screen.clone())
+        .inspect_err(|error| {
+            eprintln!("[sonor] could not start dictation: {error:#}");
+            screen.failed("Couldn't start dictation. Close Sonor and open it again.".into());
+        })
+        .ok();
+    let controls = backend.as_ref().map(Backend::controls);
+    let window = handle.clone();
+    handle.update(move |s, _| {
+        s.controls = controls;
+        s.handle = Some(window);
+    });
+    let tray = tray(&handle);
+    app.run();
+    // Removes the tray icon and releases the keyboard hook.
+    drop((tray, backend));
 }
 
 /// Passes engine news to the window and the floating bar.
@@ -214,6 +221,10 @@ impl Screen {
 }
 
 impl Ui for Screen {
+    fn chime(&self) {
+        chime::play();
+    }
+
     fn listening(&self) {
         self.app.update(|s, _| {
             s.wave.reset();

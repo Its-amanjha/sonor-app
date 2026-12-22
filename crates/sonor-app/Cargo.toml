@@ -20,11 +20,13 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "cbb002beab2ee9957f9bf
 sonor-audio = { path = "../sonor-audio" }
 sonor-cleanup = { path = "../sonor-cleanup" }
 sonor-platform = { path = "../sonor-platform" }
-# Draws the floating bar.
+# Draws the floating bar, plays the start sound and starts Sonor with Windows.
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }

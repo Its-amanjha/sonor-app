@@ -173,3 +173,50 @@ fn the_week_comes_from_the_stats() {
     assert_eq!(app.week[6], 7, "today is the last day");
     assert_eq!(app.week.iter().sum::<u32>(), 7);
 }
+
+#[test]
+fn a_microphone_is_chosen_saved_and_shown_when_it_is_missing() {
+    let dir = TempDir::new();
+    let file = dir.path.join("settings.json");
+    let mut app = settings_app(&dir.path);
+    app.settings.show_microphones(vec!["Desk".into(), "Headset".into()]);
+    let mut rt = window(app);
+    press(&mut rt, "microphone-2");
+    assert!(rt.find("microphones").is_none(), "the list closes");
+    assert!(wait_until(|| Settings::load(&file).microphone.as_deref() == Some("Headset")));
+
+    // The headset was unplugged. It stays the choice for when it comes back.
+    let mut app = settings_app(&dir.path);
+    app.settings.show_microphones(vec!["Desk".into()]);
+    let mut rt = window(app);
+    assert!(rt.find(&format!("microphone-{}", usize::MAX)).is_some());
+    press(&mut rt, "microphone-0");
+    assert!(wait_until(|| Settings::load(&file).microphone.is_none()));
+}
+
+#[test]
+fn the_start_sound_can_be_turned_off() {
+    let dir = TempDir::new();
+    let file = dir.path.join("settings.json");
+    let mut rt = window(settings_app(&dir.path));
+    assert!(rt.state.settings.settings.sound_on_start);
+    press(&mut rt, "start-sound");
+    assert!(wait_until(|| file.exists() && !Settings::load(&file).sound_on_start));
+}
+
+#[test]
+fn start_with_windows_follows_the_windows_list() {
+    let list = crate::autostart::tests::TestList::new("page");
+    let mut app = Sonor::new(None);
+    app.tab = Tab::Settings;
+    app.settings.use_autostart(Some(list.autostart()));
+    let mut rt = window(app);
+    press(&mut rt, "autostart");
+    assert!(rt.state.settings.starts_with_windows && list.autostart().is_on());
+
+    // Switched off somewhere else while another page was open.
+    press(&mut rt, "Notes");
+    list.autostart().set(false).unwrap();
+    press(&mut rt, "Settings");
+    assert!(!rt.state.settings.starts_with_windows);
+}

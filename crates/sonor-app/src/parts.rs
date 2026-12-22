@@ -17,6 +17,11 @@ pub fn page(key: &'static str) -> El {
 
 /// One setting: its name, a short explanation, and its control.
 pub fn setting(title: &'static str, help: &'static str, control: El, t: &Theme) -> El {
+    setting_with(title, help, control, None, t)
+}
+
+/// Like [`setting`], with something below it, such as a list to choose from.
+pub fn setting_with(title: &'static str, help: &'static str, control: El, below: Option<El>, t: &Theme) -> El {
     col()
         .key(title)
         .w_full()
@@ -36,6 +41,7 @@ pub fn setting(title: &'static str, help: &'static str, control: El, t: &Theme) 
                 )
                 .child(control),
         )
+        .children(below)
         .child(line(t))
 }
 

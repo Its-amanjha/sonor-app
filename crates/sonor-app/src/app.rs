@@ -135,6 +135,9 @@ impl Sonor {
         self.words.settle();
         self.history.forget_delete();
         self.settings.forget_delete();
+        if tab == Tab::Settings {
+            self.settings.refresh();
+        }
     }
 
     /// Copy `text` and let the control named `id` say so for a moment.

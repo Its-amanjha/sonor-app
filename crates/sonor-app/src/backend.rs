@@ -14,6 +14,8 @@ use sonor_platform::{DictationEngine, EngineControls};
 
 /// What the engine tells the screen. Called from the engine's event thread.
 pub trait Ui: Send + 'static {
+    /// Play the start sound.
+    fn chime(&self);
     fn listening(&self);
     fn level(&self, level: f32);
     fn writing(&self);
@@ -100,7 +102,6 @@ impl Store {
     }
 
     /// Removes the text of every dictation, in damaged-file copies too.
-    #[allow(dead_code)] // Settings uses it.
     pub fn clear_history(&self) -> std::io::Result<()> {
         let path = self.dir.join("stats.json");
         let mut store = lock(&self.stats);
@@ -110,7 +111,6 @@ impl Store {
     }
 
     /// Change the settings and save them.
-    #[allow(dead_code)] // Settings uses it.
     pub fn edit_settings(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
         let mut settings = lock(&self.settings);
         change(&mut settings);
@@ -118,7 +118,6 @@ impl Store {
     }
 
     /// Change the spellings and save them.
-    #[allow(dead_code)] // Words uses it.
     pub fn edit_dictionary(&self, change: impl FnOnce(&mut DictionaryStore)) -> anyhow::Result<()> {
         let mut dictionary = lock(&self.dictionary);
         change(&mut dictionary);
@@ -126,7 +125,6 @@ impl Store {
     }
 
     /// Change the shortcuts and save them.
-    #[allow(dead_code)] // Words uses it.
     pub fn edit_snippets(&self, change: impl FnOnce(&mut SnippetStore)) -> anyhow::Result<()> {
         let mut snippets = lock(&self.snippets);
         change(&mut snippets);
@@ -134,13 +132,11 @@ impl Store {
     }
 
     /// The text on the Notes page. Empty when nothing was saved.
-    #[allow(dead_code)] // Notes uses it.
     pub fn note(&self) -> String {
         sonor_core::settings::read_text_with_retry(&self.dir.join("note.txt")).unwrap_or_default()
     }
 
     /// Writes beside the old note first, so a crash can't leave half a note.
-    #[allow(dead_code)] // Notes uses it.
     pub fn save_note(&self, text: &str) -> std::io::Result<()> {
         let new = self.dir.join("note.txt.new");
         std::fs::write(&new, text)?;
@@ -214,6 +210,7 @@ impl Backend {
         let clean = store.clone();
         let (engine, events) =
             DictationEngine::spawn(store.whisper_model(), move |raw: &str, peak: f32| clean.clean(raw, peak))?;
+        engine.controls().set_microphone(lock(&store.settings).microphone.clone());
         std::thread::spawn(move || forward(events, &store, &ui));
         Ok(Self { engine })
     }
@@ -227,7 +224,12 @@ impl Backend {
 fn forward(events: Receiver<EngineEvent>, store: &Store, ui: &impl Ui) {
     for event in events {
         match event {
-            EngineEvent::BarState(BarState::Recording) => ui.listening(),
+            EngineEvent::BarState(BarState::Recording) => {
+                if lock(&store.settings).sound_on_start {
+                    ui.chime();
+                }
+                ui.listening();
+            }
             EngineEvent::BarState(BarState::Transcribing) => ui.writing(),
             // `Completed` and `Failed` carry the details for these two.
             EngineEvent::BarState(BarState::Done | BarState::Error) => {}
@@ -252,6 +254,7 @@ mod tests {
 
     struct Log(mpsc::Sender<String>);
     impl Ui for Log {
+        fn chime(&self) { self.0.send("chime".into()).unwrap(); }
         fn listening(&self) { self.0.send("listening".into()).unwrap(); }
         fn level(&self, _: f32) {}
         fn writing(&self) { self.0.send("writing".into()).unwrap(); }
@@ -277,7 +280,7 @@ mod tests {
         drop(tx);
         let (log, seen) = mpsc::channel();
         forward(events, &store, &Log(log));
-        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["listening", "writing", "completed 2: Hello there", "idle"]);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["chime", "listening", "writing", "completed 2: Hello there", "idle"]);
 
         let saved = Store::load_from(dir.clone()).unwrap();
         assert_eq!(saved.history()[0].text, "Hello there");

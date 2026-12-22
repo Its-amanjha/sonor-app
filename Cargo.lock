@@ -4465,6 +4465,7 @@ dependencies = [
  "sonor-cleanup",
  "sonor-core",
  "sonor-platform",
+ "windows 0.58.0",
 ]
 
 [[package]]

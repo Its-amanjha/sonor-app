@@ -1,20 +1,32 @@
-//! What you said: every dictation on the left, the chosen one in full on the right.
+//! Home: what you said, oldest at the top and newest above the talk box, like a chat.
 
 use rune::{El, Key, KeyEvent, LocalTime, OverscrollBehavior, ScrollSpec, TextEdit, TextWrap, Tx, col, row, text};
 use sonor_core::HistoryItem;
 
 use crate::app::{Phase, Sonor};
-use crate::icons::{self, app_name, app_tile, tile};
+use crate::icons::{app_name, app_tile_sized};
 use crate::parts;
+use crate::screens::settings;
 use crate::theme::{self, Theme};
 
-/// Rows drawn at once. Search still looks through everything.
+/// Dictations drawn at once. Search still looks through everything.
 const SHOWN: usize = 200;
+/// Days in the side list.
+const DAYS: usize = 30;
+
+/// Which dictations are on the page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Filter {
+    Day(i64),
+    Program(String),
+}
 
 pub struct History {
     /// Newest first.
     items: Vec<Said>,
-    query: TextEdit,
+    /// The search field in the side list. While it has text, `filter` is ignored.
+    pub query: TextEdit,
+    pub filter: Filter,
     /// Position in `items`. Read it through [`History::current`].
     selected: usize,
     /// "Delete" was pressed once and waits for the second press.
@@ -28,21 +40,27 @@ struct Said {
     ts_unix: u64,
     time: String,
     app: Option<String>,
-    words: u32,
     day: i64,
     date: String,
 }
 
 impl Default for History {
     fn default() -> Self {
-        Self { items: Vec::new(), query: TextEdit::new(""), selected: 0, confirming: false }
+        Self { items: Vec::new(), query: TextEdit::new(""), filter: Filter::Day(today()), selected: 0, confirming: false }
     }
 }
 
 impl History {
-    /// New text arrived, so the newest dictation is selected.
+    /// New text arrived, so its day is shown and it is selected.
     pub fn set(&mut self, items: Vec<HistoryItem>) {
         self.items = items.into_iter().map(Said::new).collect();
+        self.show(Filter::Day(self.items.first().map_or_else(today, |said| said.day)));
+    }
+
+    /// Show a day or a program instead of search results.
+    pub fn show(&mut self, filter: Filter) {
+        self.filter = filter;
+        self.query = TextEdit::new("");
         self.select(0);
     }
 
@@ -51,16 +69,29 @@ impl History {
         self.confirming = false;
     }
 
-    /// Positions of the dictations that match the search.
-    fn matches(&self) -> Vec<usize> {
-        let query = self.query.text.trim().to_lowercase();
-        (0..self.items.len()).filter(|i| self.items[*i].folded.contains(&query)).collect()
+    fn searching(&self) -> bool {
+        !self.query.text.trim().is_empty()
     }
 
-    /// The dictation shown on the right: the selected one, or the first match.
+    /// Positions of the dictations on the page, newest first.
+    fn matches(&self) -> Vec<usize> {
+        let query = self.query.text.trim().to_lowercase();
+        let on_page = |said: &Said| match &self.filter {
+            _ if !query.is_empty() => said.folded.contains(&query),
+            Filter::Day(day) => said.day == *day,
+            Filter::Program(name) => said.app.as_ref() == Some(name),
+        };
+        (0..self.items.len()).filter(|i| on_page(&self.items[*i])).collect()
+    }
+
+    /// The selected dictation, or the newest one on the page.
     fn current(&self) -> Option<usize> {
         let found = self.matches();
         found.iter().find(|i| **i == self.selected).or(found.first()).copied()
+    }
+
+    pub fn forget_delete(&mut self) {
+        self.confirming = false;
     }
 
     #[cfg(test)]
@@ -68,12 +99,50 @@ impl History {
         self.current().map(|i| self.items[i].text.as_str())
     }
 
+    /// Down goes to the next newer dictation.
     fn step(&mut self, down: bool) -> Option<usize> {
         let found: Vec<usize> = self.matches().into_iter().take(SHOWN).collect();
         let at = found.iter().position(|i| Some(*i) == self.current())?;
-        let next = if down { (at + 1).min(found.len() - 1) } else { at.saturating_sub(1) };
+        let next = if down { at.saturating_sub(1) } else { (at + 1).min(found.len() - 1) };
         self.select(found[next]);
         Some(found[next])
+    }
+
+    /// Days with dictations, newest first, with today always there: day, name and count.
+    pub fn days(&self, today: i64) -> Vec<(i64, String, usize)> {
+        let mut days = vec![(today, "Today".to_string(), 0)];
+        for said in &self.items {
+            if let Some((_, _, count)) = days.iter_mut().find(|(day, ..)| *day == said.day) {
+                *count += 1;
+            } else if days.len() < DAYS {
+                days.push((said.day, said.day_title(today), 1));
+            }
+        }
+        days
+    }
+
+    /// The programs you talked into, most used first.
+    pub fn programs(&self) -> Vec<(String, usize)> {
+        let mut programs: Vec<(String, usize)> = Vec::new();
+        for name in self.items.iter().filter_map(|said| said.app.as_ref()) {
+            match programs.iter_mut().find(|(known, _)| known == name) {
+                Some((_, count)) => *count += 1,
+                None => programs.push((name.clone(), 1)),
+            }
+        }
+        programs.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        programs
+    }
+
+    /// The name of what is on the page.
+    pub fn title(&self) -> String {
+        match &self.filter {
+            _ if self.searching() => "Search".into(),
+            Filter::Program(name) => name.clone(),
+            Filter::Day(day) => {
+                self.days(today()).into_iter().find(|(known, ..)| known == day).map_or_else(|| "Today".into(), |(_, name, _)| name)
+            }
+        }
     }
 }
 
@@ -87,14 +156,9 @@ impl Said {
             ts_unix: item.ts_unix,
             time: clock_time(at.hour, at.minute),
             app,
-            words: item.words,
             day: day_number(&at, item.ts_unix),
             date: format!("{} {}", at.day, MONTHS[(at.month as usize).clamp(1, 12) - 1]),
         }
-    }
-
-    fn tile(&self) -> El {
-        self.app.as_deref().map_or_else(|| tile(&icons::MIC, icons::GREY), app_tile)
     }
 
     fn day_title(&self, today: i64) -> String {
@@ -116,7 +180,7 @@ fn day_number(at: &LocalTime, ts_unix: u64) -> i64 {
     (ts_unix as i64 + i64::from(at.offset)).div_euclid(86_400)
 }
 
-fn today() -> i64 {
+pub fn today() -> i64 {
     let now = crate::backend::unix_now();
     day_number(&LocalTime::at(now as i64 * 1000), now)
 }
@@ -132,127 +196,96 @@ fn row_key(index: usize) -> String {
 }
 
 pub fn view(app: &Sonor, t: &Theme) -> El {
-    if app.history.items.is_empty() && app.phase == Phase::Idle {
-        return empty(t);
-    }
-    let today = today();
-    let left = col()
-        .key("left")
-        .child(parts::search(&app.history.query, "Search what you said", |app| &mut app.history.query, t))
-        .child(parts::line(t))
-        .child(parts::list(rows(app, today, t)));
-    let right = match app.phase {
-        Phase::Listening => listening(app, t),
-        _ => app.history.current().map_or_else(col, |i| detail(&app.history.items[i], today, t)),
+    let on = app.settings.tidy;
+    let tidy = parts::quiet("tidy-chip", if on { "Tidy up: on" } else { "Tidy up: off" }, false, t)
+        .on_press(|app: &mut Sonor| settings::set_tidy(app, !app.settings.tidy));
+    let found = app.history.matches();
+    let feed = if found.is_empty() {
+        let (title, help) = if app.history.searching() {
+            ("Nothing matches", "Try a shorter word.")
+        } else {
+            ("Nothing here yet", "What you say shows up here, and Sonor types it where your cursor is.")
+        };
+        col()
+            .key("empty")
+            .w_full()
+            .grow(1.0)
+            .center()
+            .gap(4.0)
+            .child(text(title).role("heading").font(theme::TITLE).color(t.ink))
+            .child(text(help).font(theme::BODY).color(t.soft))
+    } else {
+        let current = app.history.current();
+        // A different day starts at its newest dictation again.
+        col()
+            .key(format!("feed-{}", app.history.title()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(8.0)
+            .py(16.0)
+            .scroll(ScrollSpec { stick_bottom: true, ..ScrollSpec::default() })
+            .overscroll_behavior(OverscrollBehavior::None)
+            .child(col().grow(1.0))
+            .children(found.iter().take(SHOWN).rev().map(|i| card(app, *i, current == Some(*i), t)))
     };
-    parts::split(left, right.key("right"), t)
+    parts::page("home").child(feed).child(parts::talk_box(app, "in any app and talk", vec![tidy], t))
 }
 
-fn empty(t: &Theme) -> El {
-    col()
-        .key("empty")
+fn card(app: &Sonor, i: usize, selected: bool, t: &Theme) -> El {
+    let said = &app.history.items[i];
+    let program = said.app.clone().unwrap_or_default();
+    let place = if program.is_empty() { "Unknown app" } else { &program };
+    let one_day = matches!(app.history.filter, Filter::Day(_)) && !app.history.searching();
+    let when = if one_day { said.time.clone() } else { format!("{} {}", said.day_title(today()), said.time) };
+    let copy = if app.is_copied(&row_key(i)) { "Copied" } else { "Copy" };
+    let mut buttons = Vec::new();
+    if selected {
+        let confirming = app.history.confirming;
+        let label = if confirming { "Press again to delete" } else { "Delete" };
+        buttons.push(parts::quiet("delete", label, confirming, t).on_press(|app: &mut Sonor| delete_current(app)));
+    }
+    buttons.push(parts::quiet(format!("copy-{i}"), copy, true, t).on_press(move |app: &mut Sonor, tx: &mut Tx| copy_one(app, i, tx)));
+    row()
+        .key(row_key(i))
         .w_full()
-        .h_full()
-        .center()
-        .gap(8.0)
-        .child(text("Hold Ctrl + Alt, say something, and let go.").role("heading").font(theme::READING).color(t.ink))
-        .child(text("Sonor types it where your cursor is and keeps a copy here.").font(theme::BODY).color(t.soft))
-}
-
-fn rows(app: &Sonor, today: i64, t: &Theme) -> Vec<El> {
-    let history = &app.history;
-    let (found, current) = (history.matches(), history.current());
-    let listening = app.phase == Phase::Listening;
-    let mut rows = Vec::new();
-    if listening {
-        rows.push(parts::list_title("day-now".into(), "Now".into(), t));
-        rows.push(parts::list_row("now", true, tile(&icons::MIC, icons::RED), "Listening".into(), String::new(), t));
-    }
-    let mut day = None;
-    for i in found.iter().copied().take(SHOWN) {
-        let said = &history.items[i];
-        if day != Some(said.day) {
-            day = Some(said.day);
-            rows.push(parts::list_title(format!("day-{}", said.day), said.day_title(today), t));
-        }
-        let line = said.text.split_whitespace().take(24).collect::<Vec<_>>().join(" ");
-        let selected = !listening && current == Some(i);
-        rows.push(
-            parts::list_row(row_key(i), selected, said.tile(), line, said.time.clone(), t)
-                .on_press(move |app: &mut Sonor| app.history.select(i)),
-        );
-    }
-    let note = match found.len() {
-        0 if !history.items.is_empty() => Some("Nothing matches. Try a shorter word."),
-        n if n > SHOWN => Some("Search to find older ones."),
-        _ => None,
-    };
-    rows.extend(note.map(|note| parts::list_title("note".into(), note.into(), t)));
-    rows
-}
-
-fn listening(app: &Sonor, t: &Theme) -> El {
-    col()
-        .center()
-        .gap(20.0)
-        .child(app.wave.view(100.0, 46, t.live))
-        .child(text("Listening. Let go when you are done.").font(theme::INPUT).color(t.ink))
-}
-
-fn detail(said: &Said, today: i64, t: &Theme) -> El {
-    let value = |value: String| text(value).font(theme::BODY).color(t.ink);
-    let app = said.app.clone().unwrap_or_else(|| "Unknown app".into());
-    let unit = if said.words == 1 { "word" } else { "words" };
-    col()
+        .shrink_by(0.0)
+        .gap(13.0)
+        .pl(15.0)
+        .pr(8.0)
+        .pt(12.0)
+        .pb(7.0)
+        .radius(12.0)
+        .fill(t.card)
+        .border(1.0, if selected { t.edge } else { t.card_edge })
+        .role("option")
+        .checked(selected)
+        .label(said.text.clone())
+        .on_press(move |app: &mut Sonor, tx: &mut Tx| copy_one(app, i, tx))
+        .child(app_tile_sized(&program, 26.0))
         .child(
             col()
-                .key(format!("reading-{}", said.ts_unix))
-                .w_full()
                 .grow(1.0)
-                .min_h(0.0)
-                .px(theme::PAD)
-                .py(26.0)
-                .scroll(ScrollSpec::default())
-                .overscroll_behavior(OverscrollBehavior::None)
+                .min_w(0.0)
+                .child(text(said.text.clone()).font(theme::READING).color(t.ink).wrap().text_wrap(TextWrap::Pretty).pr(8.0))
                 .child(
-                    text(said.text.clone())
-                        .key("said-text")
-                        .font(theme::READING)
-                        .color(t.ink)
-                        .wrap()
-                        .text_wrap(TextWrap::Pretty)
-                        .selectable(true),
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(el_grow(text(format!("{place}, {when}")).font(theme::SMALL).color(t.soft).truncate()))
+                        .children(buttons),
                 ),
         )
-        .child(
-            col()
-                .key("info")
-                .w_full()
-                .shrink_by(0.0)
-                .px(theme::PAD)
-                .pb(14.0)
-                .child(parts::info("Typed in", row().gap(8.0).center_y().child(said.tile()).child(value(app)), t))
-                .child(parts::info("When", value(format!("{}, {}", said.day_title(today), said.time)), t))
-                .child(parts::info("Length", value(format!("{} {unit}", said.words)), t)),
-        )
 }
 
-pub fn actions(app: &Sonor, t: &Theme) -> Vec<El> {
-    if app.history.current().is_none() {
-        return Vec::new();
-    }
-    let delete = if app.history.confirming { "Press again to delete" } else { "Delete" };
-    let copy = if app.is_copied("history") { "Copied" } else { "Copy" };
-    vec![
-        parts::action("delete", delete, Some("Del"), app.history.confirming, t).on_press(|app: &mut Sonor| delete_current(app)),
-        parts::action("copy", copy, Some("Enter"), true, t).on_press(copy_current),
-    ]
+fn el_grow(child: El) -> El {
+    col().grow(1.0).min_w(0.0).child(child)
 }
 
-fn copy_current(app: &mut Sonor, tx: &mut Tx) {
-    if let Some(i) = app.history.current() {
-        let text = app.history.items[i].text.clone();
-        app.copy("history", text, tx);
+fn copy_one(app: &mut Sonor, i: usize, tx: &mut Tx) {
+    if let Some(text) = app.history.items.get(i).map(|said| said.text.clone()) {
+        app.history.select(i);
+        app.copy(&row_key(i), text, tx);
     }
 }
 
@@ -260,6 +293,7 @@ fn copy_current(app: &mut Sonor, tx: &mut Tx) {
 fn delete_current(app: &mut Sonor) {
     let Some(i) = app.history.current() else { return };
     if !app.history.confirming {
+        app.history.select(i);
         app.history.confirming = true;
         return;
     }
@@ -276,12 +310,14 @@ pub fn on_key(app: &mut Sonor, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
         Key::Up | Key::Down => {
             if let Some(i) = app.history.step(event.key == Key::Down) {
-                tx.scroll_into_view_in("list", row_key(i));
+                tx.scroll_into_view(row_key(i));
             }
             true
         }
         Key::Enter => {
-            copy_current(app, tx);
+            if let Some(i) = app.history.current() {
+                copy_one(app, i, tx);
+            }
             true
         }
         Key::Delete if !searching => {
@@ -324,9 +360,26 @@ mod tests {
     }
 
     #[test]
+    fn days_and_programs_are_counted() {
+        let item = |ts_unix, app: &str| HistoryItem { ts_unix, text: "Hi".into(), app: Some(app.into()), words: 1 };
+        let mut history = History::default();
+        let (now, day) = (1_700_050_000, 86_400);
+        history.set(vec![item(now, "Slack"), item(now - day, "Code.exe"), item(now - day, "Code.exe")]);
+        let newest = history.items[0].day;
+        let days: Vec<_> = history.days(newest).into_iter().map(|(_, name, count)| (name, count)).collect();
+        assert_eq!(days, [("Today".to_string(), 1), ("Yesterday".to_string(), 2)]);
+        assert_eq!(history.programs(), [("VS Code".to_string(), 2), ("Slack".to_string(), 1)]);
+
+        assert_eq!(history.matches(), [0], "a new dictation shows its own day");
+        history.show(Filter::Program("VS Code".into()));
+        assert_eq!(history.matches(), [1, 2]);
+    }
+
+    #[test]
     fn arrows_stop_at_both_ends() {
         let mut history = history(&["a", "b"]);
-        let steps = [true, true, false, false].map(|down| history.step(down));
+        // The newest is at the bottom, so Up goes to the older one.
+        let steps = [false, false, true, true].map(|down| history.step(down));
         assert_eq!(steps, [Some(1), Some(1), Some(0), Some(0)]);
     }
 }

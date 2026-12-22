@@ -60,6 +60,8 @@ struct FakeProcessor {
     model_panics_once: bool,
     clean_panics_once: bool,
     paste_fails: bool,
+    /// Hears "load" and "free" as they happen.
+    model: Option<Sender<&'static str>>,
 }
 
 impl Processor for FakeProcessor {
@@ -70,7 +72,16 @@ impl Processor for FakeProcessor {
         if self.warmup_fails {
             return Err(anyhow!("model missing at startup"));
         }
+        if let Some(model) = &self.model {
+            model.send("load")?;
+        }
         Ok(())
+    }
+
+    fn rest(&mut self) {
+        if let Some(model) = &self.model {
+            model.send("free").unwrap();
+        }
     }
 
     fn transcribe(&mut self, capture: usize) -> Result<Transcription> {
@@ -118,6 +129,10 @@ struct TestEngine {
 
 impl TestEngine {
     fn spawn(backend: FakeCapture, processor: FakeProcessor, max: Duration) -> Self {
+        Self::spawn_with_idle(backend, processor, (max, MODEL_IDLE))
+    }
+
+    fn spawn_with_idle(backend: FakeCapture, processor: FakeProcessor, limits: (Duration, Duration)) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (events, event_rx) = mpsc::channel();
         let worker_commands = commands.clone();
@@ -128,7 +143,7 @@ impl TestEngine {
                 (worker_commands, command_rx),
                 events,
                 &AtomicBool::new(false),
-                max,
+                limits,
             )
         });
         Self {
@@ -460,4 +475,33 @@ fn recording_started_after_clipboard_preparation_prevents_injection() {
     );
     recording.set(false);
     assert_eq!(recording.while_idle(|| 1), Some(1));
+}
+
+#[test]
+fn the_model_is_freed_when_idle_and_loaded_while_the_user_talks() {
+    let (model, heard) = mpsc::channel();
+    let engine = TestEngine::spawn_with_idle(
+        FakeCapture::default(),
+        FakeProcessor {
+            model: Some(model),
+            ..Default::default()
+        },
+        (MAX_RECORDING, Duration::from_millis(60)),
+    );
+    let next = || heard.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!([next(), next()], ["load", "free"]);
+
+    engine.hold(Source::Ui, true);
+    engine.bar(BarState::Recording);
+    assert_eq!(next(), "load", "it loads before the key is released");
+    thread::sleep(Duration::from_millis(250));
+    assert!(heard.try_recv().is_err(), "a long recording keeps the model");
+
+    engine.hold(Source::Ui, false);
+    engine.bar(BarState::Transcribing);
+    engine.completed(1);
+    engine.bar(BarState::Done);
+    engine.bar(BarState::Idle);
+    assert_eq!(next(), "free");
+    engine.shutdown();
 }

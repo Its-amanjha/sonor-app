@@ -1,10 +1,9 @@
-//! Line icons on a 24 point grid, all with the same stroke, and the small coloured tiles.
+//! Line icons on a 24 point grid, all with the same stroke, and the small coloured program tiles.
 
 use rune::{Color, El, Icon, TextStyle, icon, row, text};
 
 macro_rules! icons {
     ($($name:ident = $id:literal, $body:literal;)*) => {$(
-        #[allow(dead_code)] // The Words, Notes and Settings screens use the rest.
         pub static $name: Icon = Icon {
             name: concat!("sonor-", $id), view: 24.0,
             body: concat!(r#"<g fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">"#, $body, "</g>"),
@@ -24,33 +23,26 @@ icons! {
     MAIL = "mail", r#"<path d="M3 6h18v12H3zM3 7l9 7 9-7"/>"#;
     GLOBE = "globe", r#"<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c5 5 5 11 0 16-5-5-5-11 0-16"/>"#;
     SPELLING = "spelling", r#"<path d="M5 6V4h14v2M12 4v16M9 20h6"/>"#;
-    SHORTCUT = "shortcut", r#"<path d="M13 3L5 14h6l-1 7 9-12h-6z"/>"#;
-    WAND = "wand", r#"<path d="M4 20L15 9M15 4v4M13 6h4M19 10v4M17 12h4"/>"#;
-    CHART = "chart", r#"<path d="M5 20v-9M12 20V4M19 20v-6"/>"#;
+    HOME = "home", r#"<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>"#;
+    DAY = "day", r#"<path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/>"#;
     SLIDERS = "sliders", r#"<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>"#;
 }
 
-pub const BLUE: u32 = 0x2f7de1;
-pub const PURPLE: u32 = 0x8e3f96;
-pub const RED: u32 = 0xd8472c;
-pub const ORANGE: u32 = 0xc97512;
-pub const INDIGO: u32 = 0x5b55c9;
-pub const GREY: u32 = 0x66666f;
+const BLUE: u32 = 0x2f7de1;
+const PURPLE: u32 = 0x8e3f96;
+const RED: u32 = 0xd8472c;
+const ORANGE: u32 = 0xc97512;
+const INDIGO: u32 = 0x5b55c9;
+const GREY: u32 = 0x66666f;
 
 const LETTER: TextStyle = TextStyle::new(13.0, 600.0).lh(16.0);
 
-pub fn tile(image: &'static Icon, color: u32) -> El {
-    plate(color).child(icon(image, 15.0).color(Color::WHITE))
+fn tile(image: &'static Icon, color: u32, size: f32) -> El {
+    plate(color, size).child(icon(image, size * 0.62).color(Color::WHITE))
 }
 
-fn plate(color: u32) -> El {
-    row()
-        .size(24.0, 24.0)
-        .shrink_by(0.0)
-        .radius(6.5)
-        .center()
-        .fill(Color::srgb(color))
-        .gradient(Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.0))
+fn plate(color: u32, size: f32) -> El {
+    row().size(size, size).shrink_by(0.0).radius(size * 0.27).center().fill(Color::srgb(color))
 }
 
 /// Windows reports programs as "Code.exe". This is the name people know.
@@ -73,19 +65,20 @@ pub fn app_name(raw: &str) -> String {
 }
 
 /// A tile for the program a dictation was typed in. `name` comes from [`app_name`].
-pub fn app_tile(name: &str) -> El {
+pub fn app_tile_sized(name: &str, size: f32) -> El {
     match name.to_lowercase().as_str() {
-        "notepad" | "word" | "onenote" | "notion" | "obsidian" => tile(&NOTE, BLUE),
-        "vs code" | "cursor" | "terminal" | "devenv" | "zed" => tile(&CODE, INDIGO),
-        "slack" | "discord" | "whatsapp" | "teams" | "ms-teams" | "telegram" => tile(&CHAT, PURPLE),
-        "outlook" | "thunderbird" => tile(&MAIL, BLUE),
-        "chrome" | "edge" | "firefox" | "brave" | "arc" | "opera" => tile(&GLOBE, RED),
-        "sonor" => tile(&MIC, GREY),
+        "" => tile(&MIC, GREY, size),
+        "notepad" | "word" | "onenote" | "notion" | "obsidian" => tile(&NOTE, BLUE, size),
+        "vs code" | "cursor" | "terminal" | "devenv" | "zed" => tile(&CODE, INDIGO, size),
+        "slack" | "discord" | "whatsapp" | "teams" | "ms-teams" | "telegram" => tile(&CHAT, PURPLE, size),
+        "outlook" | "thunderbird" => tile(&MAIL, BLUE, size),
+        "chrome" | "edge" | "firefox" | "brave" | "arc" | "opera" => tile(&GLOBE, RED, size),
+        "sonor" => tile(&MIC, GREY, size),
         _ => {
             const COLORS: [u32; 5] = [BLUE, ORANGE, PURPLE, INDIGO, RED];
             let pick = name.bytes().map(usize::from).sum::<usize>() % COLORS.len();
             let first = name.chars().next().unwrap_or('?').to_string();
-            plate(COLORS[pick]).child(text(first).font(LETTER).color(Color::WHITE))
+            plate(COLORS[pick], size).child(text(first).font(LETTER).color(Color::WHITE))
         }
     }
 }

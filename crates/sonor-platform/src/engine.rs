@@ -13,6 +13,8 @@ use anyhow::{anyhow, Result};
 use sonor_core::{BarState, EngineEvent};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long the speech model stays in memory after it was last needed.
+pub(crate) const MODEL_IDLE: Duration = Duration::from_secs(20);
 pub(crate) const MAX_RECORDING: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
@@ -51,7 +53,10 @@ pub(crate) trait Processor: Send {
     type Audio: Send;
     type Target: Send;
 
+    /// Load the speech model if it is not in memory.
     fn warm_up(&mut self) -> Result<()>;
+    /// Free the speech model. `warm_up` loads it again.
+    fn rest(&mut self);
     fn transcribe(&mut self, audio: Self::Audio) -> Result<Transcription>;
     fn clean(&mut self, text: &str, peak_rms: f32) -> String;
     fn app(&self, target: &Self::Target) -> Option<String>;
@@ -100,14 +105,15 @@ pub(crate) fn run<B, P>(
     commands: (Sender<Command>, Receiver<Command>),
     events: Sender<EngineEvent>,
     stopping: &AtomicBool,
-    max_recording: Duration,
+    (max_recording, model_idle): (Duration, Duration),
 ) where
     B: CaptureBackend,
     P: Processor<Audio = B::Audio, Target = B::Target>,
 {
     let recording = Recording::default();
     thread::scope(|scope| {
-        let (queue, jobs) = mpsc::channel();
+        // `None` means "a recording started": load the model while the user is talking.
+        let (queue, jobs) = mpsc::channel::<Option<((B::Audio, Option<anyhow::Error>), B::Target)>>();
         let (command_tx, command_rx) = commands;
         let worker_events = events.clone();
         let recording = &recording;
@@ -119,10 +125,35 @@ pub(crate) fn run<B, P>(
                     let _ = command_tx.send(Command::StartupFailed);
                 }
 
-                while let Ok(((audio, capture_error), target)) = jobs.recv() {
+                let mut resting = false;
+                loop {
+                    let job = if resting {
+                        jobs.recv().map_err(RecvTimeoutError::from)
+                    } else {
+                        jobs.recv_timeout(model_idle)
+                    };
                     if stopping.load(Ordering::Acquire) {
                         break;
                     }
+                    let ((audio, capture_error), target) = match job {
+                        Ok(Some(job)) => job,
+                        Ok(None) => {
+                            // `transcribe` loads it again and reports the problem.
+                            let _ = catch_unwind(AssertUnwindSafe(|| processor.warm_up()));
+                            resting = false;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            // A long recording still needs the model.
+                            if !recording.active() {
+                                processor.rest();
+                                resting = true;
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    resting = false;
                     let state = process(
                         &mut processor,
                         audio,
@@ -168,7 +199,10 @@ pub(crate) fn run<B, P>(
                         recording.set(true);
                         bar(&events, BarState::Recording);
                         match backend.start(events.clone()) {
-                            Ok(capture) => session = Some((capture, target, started)),
+                            Ok(capture) => {
+                                session = Some((capture, target, started));
+                                let _ = queue.send(None);
+                            }
                             Err(error) => {
                                 recording.set(false);
                                 failed(&events, error);
@@ -225,7 +259,7 @@ pub(crate) fn run<B, P>(
                     }
                     match audio.and_then(|audio| {
                         queue
-                            .send((audio, target))
+                            .send(Some((audio, target)))
                             .map_err(|_| anyhow!("transcription worker stopped"))
                     }) {
                         Ok(()) => {

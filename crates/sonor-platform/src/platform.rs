@@ -17,7 +17,7 @@ use sonor_core::{AsrEngine, AudioClip, EngineEvent};
 
 use crate::{
     engine::{
-        self, CaptureBackend, Command, Processor, Recording, Source, Transcription, MAX_RECORDING,
+        self, CaptureBackend, Command, Processor, Recording, Source, Transcription, MAX_RECORDING, MODEL_IDLE,
     },
     hook::{self, KeyboardHook},
     paste::Foreground,
@@ -129,7 +129,7 @@ impl DictationEngine {
                     (worker_commands, command_rx),
                     events,
                     &worker_stop,
-                    MAX_RECORDING,
+                    (MAX_RECORDING, MODEL_IDLE),
                 );
             })?;
 
@@ -229,11 +229,16 @@ impl<F: FnMut(&str, f32) -> String + Send> Processor for WindowsProcessor<F> {
     fn warm_up(&mut self) -> Result<()> {
         if self.model.is_none() {
             let engine = load_asr(self.peel_root.as_deref(), &self.whisper_path, self.threads)?;
-            let _ = self.active_asr.set(engine.name().to_owned());
-            eprintln!("Sonor speech engine: {}", engine.name());
+            if self.active_asr.set(engine.name().to_owned()).is_ok() {
+                eprintln!("Sonor speech engine: {}", engine.name());
+            }
             self.model = Some(engine);
         }
         Ok(())
+    }
+
+    fn rest(&mut self) {
+        self.model = None;
     }
 
     fn transcribe(&mut self, audio: Self::Audio) -> Result<Transcription> {

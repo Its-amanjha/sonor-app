@@ -32,6 +32,31 @@ fn send_or_focus_failure_leaves_dictation_on_clipboard() {
 }
 
 #[test]
+fn newer_clipboard_content_is_never_replaced_by_the_old_one() {
+    let result = send_and_restore(
+        || Ok(Delivery::ClipboardTaken),
+        || panic!("the newer content must stay"),
+    );
+    assert_eq!(result.unwrap(), Delivery::ClipboardTaken);
+}
+
+#[test]
+fn the_same_text_from_another_app_does_not_stop_the_paste() {
+    let sequence = Cell::new(7);
+    assert!(still_ours(&sequence, 7, || panic!("nothing changed")).unwrap());
+    assert!(still_ours(&sequence, 9, || Ok(Some(9))).unwrap());
+    assert_eq!(sequence.get(), 9, "the clipboard is restored later");
+    assert!(!still_ours(&sequence, 12, || Ok(None)).unwrap());
+}
+
+#[test]
+fn clipboard_text_is_compared_by_its_start() {
+    let data = ClipboardData::copy(TEXT_FORMAT, b"H\0i\0\0\0").unwrap();
+    assert!(data.starts_with(b"H\0i\0\0\0"));
+    assert!(!data.starts_with(b"H\0o\0\0\0"));
+}
+
+#[test]
 fn paste_does_not_release_a_physical_alt_key() {
     assert!(paste_keys_blocked(|key| key == VK_RMENU));
     let inputs = paste_keys(|key| key == VK_RMENU || key == VK_RCONTROL);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     mem::size_of,
     slice, thread,
     time::{Duration, Instant},
@@ -85,6 +86,16 @@ impl Foreground {
         if self.pid == unsafe { GetCurrentProcessId() } {
             return Ok(());
         }
+        // Clipboard managers and other apps can take the clipboard at the same moment.
+        for _ in 0..PASTE_ATTEMPTS {
+            if self.paste_once(text, recording)? == Delivery::Pasted {
+                return Ok(());
+            }
+        }
+        bail!("another app keeps changing the clipboard. Copy the text from Sonor")
+    }
+
+    fn paste_once(&self, text: &str, recording: &Recording) -> Result<Delivery> {
         // Publish this before Unicode text so no unmarked dictation is exposed.
         let private_format = clipboard_privacy_format()?;
         let privacy_marker = ClipboardData::copy(private_format, &[0])?;
@@ -110,15 +121,27 @@ impl Foreground {
             (saved, clipboard.sequence())
         };
 
+        let sequence = Cell::new(sequence);
+        // Another app may have written the same text again, for example to its history.
+        let ours = || {
+            still_ours(&sequence, unsafe { GetClipboardSequenceNumber() }, || {
+                let clipboard = OpenClipboardGuard::new(&owner)?;
+                let data = read_clipboard_format(TEXT_FORMAT).ok().flatten();
+                let same = data.is_some_and(|data| data.starts_with(&text));
+                Ok(same.then(|| clipboard.sequence()))
+            })
+        };
+
         send_and_restore(
             || {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    if self.thread == 0 || self != Self::current() {
+                    if self.thread == 0 || *self != Self::current() {
                         bail!("dictation target changed. Text is on the clipboard");
                     }
-                    if unsafe { GetClipboardSequenceNumber() } != sequence {
-                        bail!("clipboard changed before paste");
+                    if !ours()? {
+                        // The next attempt saves the newer content and restores that.
+                        return Ok(Delivery::ClipboardTaken);
                     }
                     let sent = recording
                         .while_idle(|| {
@@ -130,7 +153,7 @@ impl Foreground {
                         })
                         .transpose()?;
                     if sent == Some(true) {
-                        return Ok(());
+                        return Ok(Delivery::Pasted);
                     }
                     if Instant::now() >= deadline {
                         bail!("release held keys to paste dictation. Text is on the clipboard");
@@ -141,14 +164,26 @@ impl Foreground {
             || {
                 // Paste is asynchronous. Give the receiving app time to read the text.
                 thread::sleep(Duration::from_millis(200));
+                if !ours()? {
+                    return Ok(());
+                }
                 let clipboard = OpenClipboardGuard::new(&owner)?;
-                restore_if_current(sequence, clipboard.sequence(), || {
+                restore_if_current(sequence.get(), clipboard.sequence(), || {
                     clipboard.empty()?;
                     saved.publish()
                 })
             },
         )
     }
+}
+
+const PASTE_ATTEMPTS: usize = 3;
+
+#[derive(Debug, PartialEq)]
+enum Delivery {
+    Pasted,
+    /// Another app put something else on the clipboard before Ctrl+V was sent.
+    ClipboardTaken,
 }
 
 fn clipboard_privacy_format() -> Result<u32> {
@@ -314,6 +349,20 @@ impl ClipboardData {
         }
     }
 
+    /// Windows may round the memory up, so only the start is compared.
+    fn starts_with(&self, bytes: &[u8]) -> bool {
+        unsafe {
+            let len = GlobalSize(self.handle);
+            let ptr = GlobalLock(self.handle).cast::<u8>();
+            if ptr.is_null() {
+                return false;
+            }
+            let same = slice::from_raw_parts(ptr, len).starts_with(bytes);
+            let _ = GlobalUnlock(self.handle);
+            same
+        }
+    }
+
     fn publish(mut self) -> Result<()> {
         unsafe { SetClipboardData(self.format, HANDLE(self.handle.0)) }?;
         self.handle = HGLOBAL::default(); // Windows owns the memory now.
@@ -330,11 +379,31 @@ impl Drop for ClipboardData {
 }
 
 fn send_and_restore(
-    send: impl FnOnce() -> Result<()>,
+    send: impl FnOnce() -> Result<Delivery>,
     restore: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    send()?;
-    restore()
+) -> Result<Delivery> {
+    let delivery = send()?;
+    if delivery == Delivery::Pasted {
+        restore()?;
+    }
+    Ok(delivery)
+}
+
+/// Whether the dictation is still on the clipboard. `reread` runs only after a change,
+/// and returns the new sequence number when the text is the same.
+fn still_ours(
+    sequence: &Cell<u32>,
+    now: u32,
+    reread: impl FnOnce() -> Result<Option<u32>>,
+) -> Result<bool> {
+    if now == sequence.get() {
+        return Ok(true);
+    }
+    let Some(new) = reread()? else {
+        return Ok(false);
+    };
+    sequence.set(new);
+    Ok(true)
 }
 
 fn restore_if_current(

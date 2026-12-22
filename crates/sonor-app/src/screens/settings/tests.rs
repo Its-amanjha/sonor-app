@@ -78,7 +78,7 @@ fn categories_open_and_arrows_move_between_them() {
 
     press(&mut rt, "category-cleanup");
     assert_eq!(rt.state.settings.cat, Category::Cleanup);
-    assert!(rt.find("cleanup-levels").is_some());
+    assert!(rt.find("tidy").is_some());
 
     key(&mut rt, Key::Down);
     assert_eq!(rt.state.settings.cat, Category::Week);
@@ -103,25 +103,11 @@ fn every_setting_is_saved_and_loads_again() {
     let mut rt = window(settings_app(&dir.path));
 
     press(&mut rt, "category-cleanup");
-    let levels = [
-        ("off", CleanupMode::Raw, CleanupLevel::None),
-        ("light", CleanupMode::Local, CleanupLevel::Light),
-        ("medium", CleanupMode::Local, CleanupLevel::Medium),
-        ("high", CleanupMode::Local, CleanupLevel::High),
-    ];
-    for (key_name, mode, level) in levels {
-        press(&mut rt, key_name);
-        assert_eq!(rt.state.settings.cleanup, level);
-        assert!(
-            wait_until(|| {
-                let saved = Settings::load(&file);
-                saved.cleanup_mode == mode && saved.cleanup_level == level
-            }),
-            "{key_name} was not saved"
-        );
-        let loaded = Settings::load(&file);
-        assert_eq!(loaded.cleanup_mode, mode);
-        assert_eq!(loaded.cleanup_level, level);
+    assert!(rt.state.settings.tidy, "starts on");
+    for (on, mode) in [(false, CleanupMode::Raw), (true, CleanupMode::RulesOnly)] {
+        press(&mut rt, "tidy");
+        assert_eq!(rt.state.settings.tidy, on);
+        assert!(wait_until(|| Settings::load(&file).cleanup_mode == mode), "{mode:?} was not saved");
     }
 
     // "Keep history" starts on. Turn it off, then on again.
@@ -137,7 +123,7 @@ fn every_setting_is_saved_and_loads_again() {
     // The saved file loads into a new page with the same choices.
     let store = Store::load_from(dir.path.clone()).unwrap();
     let page = SettingsPage::new(Some(&store));
-    assert_eq!(page.cleanup, CleanupLevel::High);
+    assert!(page.tidy);
     assert!(page.settings.keep_history);
 }
 
@@ -146,18 +132,15 @@ fn an_old_raw_setting_shows_as_off() {
     let dir = TempDir::new();
     let mut settings = Settings::default();
     settings.cleanup_mode = CleanupMode::Raw;
-    settings.cleanup_level = CleanupLevel::Medium;
     settings.save(&dir.path.join("settings.json")).unwrap();
 
     let store = Store::load_from(dir.path.clone()).unwrap();
     let page = SettingsPage::new(Some(&store));
-    assert_eq!(page.cleanup, CleanupLevel::None);
-    assert_eq!(explain(page.cleanup), "Types what you said, with no tidy-up.");
+    assert!(!page.tidy);
 
     let mut rt = window(settings_app(&dir.path));
     press(&mut rt, "category-cleanup");
-    assert_eq!(rt.state.settings.cleanup, CleanupLevel::None);
-    assert!(rt.find("cleanup-help").is_some());
+    assert!(!rt.state.settings.tidy);
 }
 
 #[test]

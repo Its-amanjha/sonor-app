@@ -4,20 +4,13 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use sonor_cleanup::{PipelineContext, process};
 use sonor_core::{
-    BarState, CleanupMode, DictionaryStore, EngineEvent, HistoryItem, LlmCleaner, LoadStatus, PromptStore, Settings, SnippetStore,
+    BarState, CleanupMode, DictionaryStore, EngineEvent, HistoryItem, LoadStatus, PromptStore, Settings, SnippetStore,
     StatsStore, stats,
 };
-use sonor_platform::{DictationEngine, EngineControls, LocalLlmCleaner};
-
-/// The local model takes about 0.1 s per word on a 4-core laptop, so longer
-/// dictations use the rules.
-const MAX_LLM_WORDS: usize = 40;
-/// Covers loading the model as well as one cleanup.
-const LLM_TIMEOUT: Duration = Duration::from_secs(10);
+use sonor_platform::{DictationEngine, EngineControls};
 
 /// What the engine tells the screen. Called from the engine's event thread.
 pub trait Ui: Send + 'static {
@@ -39,7 +32,6 @@ pub struct Store {
     pub snippets: Mutex<SnippetStore>,
     pub prompts: Mutex<PromptStore>,
     pub stats: Mutex<StatsStore>,
-    llm: Mutex<Option<LocalLlmCleaner>>,
 }
 
 /// A panic elsewhere must not stop dictation, so a poisoned lock is still used.
@@ -74,7 +66,6 @@ impl Store {
             snippets: Mutex::new(snippets.store),
             prompts: Mutex::new(PromptStore::load_or_default(&dir.join("prompts.json"))),
             stats: Mutex::new(stats.store),
-            llm: Mutex::new(None),
             dir,
         })
     }
@@ -173,41 +164,15 @@ impl Store {
     fn clean(&self, raw: &str, peak_rms: f32) -> String {
         let settings = lock(&self.settings).clone();
         let context = PipelineContext {
-            mode: settings.cleanup_mode,
+            // The local AI model needed 1.7 GB of memory, so Sonor uses its instant rules.
+            mode: if settings.cleanup_mode == CleanupMode::Raw { CleanupMode::Raw } else { CleanupMode::RulesOnly },
             level: settings.cleanup_level,
             dictionary: lock(&self.dictionary).clone(),
             snippets: lock(&self.snippets).clone(),
             system_prompt: lock(&self.prompts).get_active_prompt().system_prompt.clone(),
             ..Default::default()
         };
-        if settings.cleanup_mode != CleanupMode::Local || raw.split_whitespace().count() > MAX_LLM_WORDS {
-            return process(raw, peak_rms, &context, None).text;
-        }
-        let mut llm = lock(&self.llm);
-        if llm.is_none() {
-            *llm = self.new_llm();
-        }
-        let cleaner = llm.as_mut().map(|cleaner| cleaner as &mut dyn LlmCleaner);
-        process(raw, peak_rms, &context, cleaner).text
-    }
-
-    /// `None` when the worker program or the model file is missing.
-    fn new_llm(&self) -> Option<LocalLlmCleaner> {
-        let worker = std::env::current_exe().ok()?.with_file_name("sonor-llm-worker.exe");
-        let model = first_file(&self.models(), "gguf")?;
-        worker.exists().then(|| LocalLlmCleaner::new(&worker, &model, LLM_TIMEOUT))
-    }
-
-    /// Load the cleanup model before the first dictation needs it.
-    fn warm_up_llm(&self) {
-        if lock(&self.settings).cleanup_mode != CleanupMode::Local {
-            return;
-        }
-        let mut llm = lock(&self.llm);
-        *llm = self.new_llm();
-        if let Some(Err(error)) = llm.as_mut().map(|cleaner| cleaner.transform("Reply with OK.", "OK")) {
-            eprintln!("[sonor] cleanup model warm-up failed: {error:#}");
-        }
+        process(raw, peak_rms, &context, None).text
     }
 
     pub fn models(&self) -> PathBuf {
@@ -247,9 +212,6 @@ pub struct Backend {
 
 impl Backend {
     pub fn start(store: Arc<Store>, ui: impl Ui) -> anyhow::Result<Self> {
-        let warm = store.clone();
-        std::thread::spawn(move || warm.warm_up_llm());
-
         let clean = store.clone();
         let (engine, events) =
             DictationEngine::spawn(store.whisper_model(), move |raw: &str, peak: f32| clean.clean(raw, peak))?;

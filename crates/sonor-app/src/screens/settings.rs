@@ -1,7 +1,6 @@
 //! Settings: one category on the left, its pane on the right.
 
 use rune::{Color, El, Key, KeyEvent, LocalTime, OverscrollBehavior, ScrollSpec, Tx, col, el, row, text};
-use sonor_core::cleanup::CleanupLevel;
 use sonor_core::{CleanupMode, Settings};
 
 use crate::app::Sonor;
@@ -50,22 +49,14 @@ impl Category {
     }
 }
 
-/// The four cleanup choices, what each one does, and its setting values.
-const LEVELS: [(&str, &str, CleanupLevel, &str); 4] = [
-    ("off", "Off", CleanupLevel::None, "Types what you said, with no tidy-up."),
-    ("light", "Light", CleanupLevel::Light, "Removes \"um\" and \"uh\" and fixes small mistakes. Keeps your words."),
-    ("medium", "Balanced", CleanupLevel::Medium, "Also tidies the wording to make it clear. Keeps the meaning."),
-    ("high", "High", CleanupLevel::High, "Rewrites for shorter, smoother text. Keeps every fact and name."),
-];
-
 const SHORT_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const FULL_DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 pub struct SettingsPage {
     cat: Category,
     settings: Settings,
-    /// The cleanup level shown as chosen. See [`chosen_level`].
-    cleanup: CleanupLevel,
+    /// Take out "um" and "uh". Off types exactly what was heard.
+    tidy: bool,
     /// Words said on each of the last seven days. Today is last.
     week: [u32; 7],
     /// "Delete all history" was pressed once.
@@ -76,9 +67,9 @@ impl SettingsPage {
     /// `store` is `None` in tests and pictures.
     pub fn new(store: Option<&Store>) -> Self {
         let settings = store.map(|store| lock(&store.settings).clone()).unwrap_or_default();
-        let cleanup = chosen_level(&settings);
+        let tidy = settings.cleanup_mode != CleanupMode::Raw;
         let week = store.map(Store::words_by_day).unwrap_or([0; 7]);
-        Self { cat: Category::default(), settings, cleanup, week, confirming: false }
+        Self { cat: Category::default(), settings, tidy, week, confirming: false }
     }
 
     pub fn open(&mut self, cat: Category) {
@@ -99,23 +90,6 @@ impl SettingsPage {
     pub fn ask_delete(&mut self) {
         self.confirming = true;
     }
-}
-
-/// Off means the raw text, so a raw cleanup mode shows as Off whatever the
-/// level says.
-fn chosen_level(settings: &Settings) -> CleanupLevel {
-    if settings.cleanup_mode == CleanupMode::Raw {
-        CleanupLevel::None
-    } else {
-        settings.cleanup_level
-    }
-}
-
-fn explain(level: CleanupLevel) -> &'static str {
-    LEVELS
-        .iter()
-        .find(|(_, _, chosen, _)| *chosen == level)
-        .map_or("", |(_, _, _, line)| *line)
 }
 
 pub fn view(app: &Sonor, t: &Theme) -> El {
@@ -163,31 +137,20 @@ fn talking(t: &Theme) -> El {
 }
 
 fn cleanup(app: &Sonor, t: &Theme) -> El {
-    let page = &app.settings;
-    let items = LEVELS
-        .iter()
-        .map(|&(key, label, level, _)| {
-            parts::choice(key, label, page.cleanup == level, t).on_press(move |app: &mut Sonor| choose_level(app, level))
-        })
-        .collect();
-    col()
-        .key("cleanup")
-        .w_full()
-        .child(parts::setting("How much to tidy", None, parts::choices("cleanup-levels", items, t), t))
-        .child(text(explain(page.cleanup)).key("cleanup-help").font(theme::BODY).color(t.soft).pt(14.0).wrap())
+    let on = app.settings.tidy;
+    col().key("cleanup").w_full().child(parts::setting(
+        "Tidy up what I say",
+        Some("Takes out \"um\" and \"uh\". Your other words stay as you said them."),
+        parts::switch("tidy", "Tidy up what I say", on, t).on_press(|app: &mut Sonor| set_tidy(app, !app.settings.tidy)),
+        t,
+    ))
 }
 
-fn choose_level(app: &mut Sonor, level: CleanupLevel) {
-    let mode = if level == CleanupLevel::None { CleanupMode::Raw } else { CleanupMode::Local };
-    app.settings.cleanup = level;
+fn set_tidy(app: &mut Sonor, on: bool) {
+    let mode = if on { CleanupMode::RulesOnly } else { CleanupMode::Raw };
+    app.settings.tidy = on;
     app.settings.settings.cleanup_mode = mode;
-    app.settings.settings.cleanup_level = level;
-    app.save("Couldn't save the tidy level.", move |store| {
-        store.edit_settings(move |settings| {
-            settings.cleanup_mode = mode;
-            settings.cleanup_level = level;
-        })
-    });
+    app.save("Couldn't save that setting.", move |store| store.edit_settings(move |settings| settings.cleanup_mode = mode));
 }
 
 /// Today's day number and the day number of `day` on this PC's clock.

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sonor_cleanup::{PipelineContext, process};
 use sonor_core::{
-    BarState, CleanupMode, DictionaryStore, EngineEvent, HistoryItem, LoadStatus, PromptStore, Settings, SnippetStore,
+    BarState, DictionaryStore, EngineEvent, HistoryItem, LoadStatus, Settings, SnippetStore,
     StatsStore, stats,
 };
 use sonor_platform::{DictationEngine, EngineControls};
@@ -32,7 +32,6 @@ pub struct Store {
     pub settings: Mutex<Settings>,
     pub dictionary: Mutex<DictionaryStore>,
     pub snippets: Mutex<SnippetStore>,
-    pub prompts: Mutex<PromptStore>,
     pub stats: Mutex<StatsStore>,
 }
 
@@ -66,7 +65,6 @@ impl Store {
             settings: Mutex::new(settings.settings),
             dictionary: Mutex::new(dictionary.store),
             snippets: Mutex::new(snippets.store),
-            prompts: Mutex::new(PromptStore::load_or_default(&dir.join("prompts.json"))),
             stats: Mutex::new(stats.store),
             dir,
         })
@@ -157,17 +155,12 @@ impl Store {
     }
 
     fn clean(&self, raw: &str, peak_rms: f32) -> String {
-        let settings = lock(&self.settings).clone();
         let context = PipelineContext {
-            // The local AI model needed 1.7 GB of memory, so Sonor uses its instant rules.
-            mode: if settings.cleanup_mode == CleanupMode::Raw { CleanupMode::Raw } else { CleanupMode::RulesOnly },
-            level: settings.cleanup_level,
+            mode: lock(&self.settings).cleanup_mode,
             dictionary: lock(&self.dictionary).clone(),
             snippets: lock(&self.snippets).clone(),
-            system_prompt: lock(&self.prompts).get_active_prompt().system_prompt.clone(),
-            ..Default::default()
         };
-        process(raw, peak_rms, &context, None).text
+        process(raw, peak_rms, &context)
     }
 
     pub fn models(&self) -> PathBuf {

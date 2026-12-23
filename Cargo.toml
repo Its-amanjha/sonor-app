@@ -5,11 +5,9 @@ members = [
     "crates/sonor-audio",
     "crates/sonor-asr",
     "crates/sonor-cleanup",
-    "crates/sonor-llm-worker",
     "crates/sonor-platform",
     "crates/sonor-app",
     "bench",
-    "src-tauri",
 ]
 
 [workspace.package]
@@ -23,5 +21,3 @@ authors = ["Sonor"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1.0.95"
-thiserror = "1"
-tracing = "0.1"

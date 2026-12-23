@@ -1,8 +1,6 @@
-use sonor_core::cleanup::{evaluate_gates, CleanupLevel};
 use sonor_core::dictionary::DictionaryStore;
 use sonor_core::settings::CleanupMode;
 use sonor_core::snippets::SnippetStore;
-use sonor_core::types::LlmCleaner;
 
 use crate::numbers;
 use crate::rules::{CleanupProvider, RuleBasedProvider};
@@ -10,7 +8,6 @@ use crate::rules::{CleanupProvider, RuleBasedProvider};
 /// Clips whose loudest short-window RMS is at or below this level count as
 /// near silence. Whisper sometimes invents short phrases like "Thank you."
 /// or "Bye." from silence, so those phrases are dropped only below this level.
-/// pi-inf will help tune this constant.
 pub const SILENCE_PEAK_RMS_THRESHOLD: f32 = 0.01;
 
 /// Short phrases speech recognition invents when the clip is near silent.
@@ -53,68 +50,26 @@ const NOISE_WORDS: &[&str] = &[
     "whispering",
 ];
 
-const DEFAULT_SYSTEM_PROMPT: &str = "You are a voice dictation cleanup assistant. \
-Fix punctuation and capitalization and remove filler words. Keep the speaker's own \
-words and meaning, keep all names, numbers, addresses and links, and output only the \
-cleaned text. Never answer questions and never add commentary.";
-
 /// Everything `process` needs to know about the user's setup.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PipelineContext {
     pub mode: CleanupMode,
-    pub level: CleanupLevel,
     pub dictionary: DictionaryStore,
     pub snippets: SnippetStore,
-    /// Prompt sent to a local LLM when it is used.
-    pub system_prompt: String,
 }
 
-impl Default for PipelineContext {
-    fn default() -> Self {
-        Self {
-            mode: CleanupMode::default(),
-            level: CleanupLevel::default(),
-            dictionary: DictionaryStore::default(),
-            snippets: SnippetStore::default(),
-            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
-        }
-    }
-}
-
-/// The result of the text pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PipelineOutput {
-    /// Text ready to paste.
-    pub text: String,
-    /// True when the chosen cleanup engine was unavailable or its answer was
-    /// rejected (OpenAI and Anthropic modes today, or a local model that failed
-    /// or broke the safety check) and the rule-based cleaner was used instead.
-    /// The UI can mention this to the user.
-    pub used_fallback: bool,
-}
-
-/// Turn a raw transcript into the text that gets pasted.
+/// Turn a raw transcript into the text that gets pasted. Empty means there is
+/// nothing to paste.
 ///
-/// Order: silence check, number words to digits, dictionary, cleanup for the
-/// chosen mode, safety check, snippets. Snippets are expanded last so the text
-/// the user saved is pasted exactly, without the cleaner touching it. Never
-/// panics and never calls the model outside Local mode.
-pub fn process(
-    raw: &str,
-    clip_peak_rms: f32,
-    ctx: &PipelineContext,
-    llm: Option<&mut dyn LlmCleaner>,
-) -> PipelineOutput {
-    let empty = || PipelineOutput {
-        text: String::new(),
-        used_fallback: false,
-    };
-
+/// Order: silence check, number words to digits, dictionary, filler words,
+/// snippets. Snippets are expanded last so the text the user saved is pasted
+/// exactly.
+pub fn process(raw: &str, clip_peak_rms: f32, ctx: &PipelineContext) -> String {
     // 1. Silence check: bracketed noise always goes, invented phrases go only
     //    when the clip was near silent.
     let after_silence = filter_silence(raw, clip_peak_rms);
     if after_silence.trim().is_empty() {
-        return empty();
+        return String::new();
     }
 
     // 2. The model writes numbers as words, so "fifty three" becomes "53".
@@ -140,54 +95,20 @@ pub fn process(
             after_dictionary = original;
         }
     }
-    let prepared = after_dictionary.trim().to_string();
+    let prepared = after_dictionary.trim();
     if prepared.is_empty() {
-        return empty();
+        return String::new();
     }
 
-    // 3. Cleanup for the chosen mode, then 4. the safety check on any model
-    //    output (rejected output falls back to the rules).
-    let (cleaned, used_fallback) = match ctx.mode {
-        CleanupMode::Raw => (prepared.clone(), false),
-        CleanupMode::RulesOnly => (rules_cleanup(&prepared), false),
-        CleanupMode::OpenAi | CleanupMode::Anthropic => {
-            // Remote cleanup is not built yet: use the rules and say so.
-            (rules_cleanup(&prepared), true)
-        }
-        CleanupMode::Local => {
-            if ctx.level.bypasses_llm() {
-                (rules_cleanup(&prepared), false)
-            } else {
-                match llm {
-                    Some(cleaner) => {
-                        let prompt = build_system_prompt(ctx);
-                        match cleaner.transform(&prompt, &prepared) {
-                            Ok(candidate) => {
-                                let candidate = candidate.trim().to_string();
-                                let accepted = !candidate.is_empty()
-                                    && evaluate_gates(&prepared, &candidate).passed()
-                                    && !lost_snippet_trigger(&prepared, &candidate, ctx);
-                                if accepted {
-                                    (candidate, false)
-                                } else {
-                                    (rules_cleanup(&prepared), true)
-                                }
-                            }
-                            Err(_) => (rules_cleanup(&prepared), true),
-                        }
-                    }
-                    None => (rules_cleanup(&prepared), true),
-                }
-            }
-        }
+    // 4. Filler words.
+    let cleaned = match ctx.mode {
+        CleanupMode::Raw => prepared.to_string(),
+        CleanupMode::RulesOnly => rules_cleanup(prepared),
     };
 
     // 5. Snippets last: the saved expansion is pasted exactly as written.
     //    A trigger written with number words still matches the digit text.
-    PipelineOutput {
-        text: snippets_with_numbers(&ctx.snippets).expand(&cleaned),
-        used_fallback,
-    }
+    snippets_with_numbers(&ctx.snippets).expand(&cleaned)
 }
 
 /// A copy of the dictionary whose mishearings are also written in digit form,
@@ -210,26 +131,6 @@ fn snippets_with_numbers(store: &SnippetStore) -> SnippetStore {
         snippet.trigger = numbers::to_digits(&snippet.trigger);
     }
     copy
-}
-
-/// True when the model dropped a snippet trigger that was in its input.
-/// Without the trigger the user's saved text would never be inserted.
-fn lost_snippet_trigger(before: &str, after: &str, ctx: &PipelineContext) -> bool {
-    let before_lc = before.to_lowercase();
-    let after_lc = after.to_lowercase();
-    ctx.snippets.snippets.iter().any(|s| {
-        if !s.enabled {
-            return false;
-        }
-        let trigger = s.trigger.trim().to_lowercase();
-        if trigger.is_empty() {
-            return false;
-        }
-        let digit_trigger = numbers::to_digits(&trigger).to_lowercase();
-        let in_before = before_lc.contains(&trigger) || before_lc.contains(&digit_trigger);
-        let in_after = after_lc.contains(&trigger) || after_lc.contains(&digit_trigger);
-        in_before && !in_after
-    })
 }
 
 /// True when the clip's loudest level is too quiet to be real speech.
@@ -262,15 +163,6 @@ fn rules_cleanup(text: &str) -> String {
     match RuleBasedProvider::new().cleanup(text) {
         Ok(cleaned) => cleaned,
         Err(_) => text.to_string(),
-    }
-}
-
-fn build_system_prompt(ctx: &PipelineContext) -> String {
-    let modifier = ctx.level.modifier();
-    if modifier.is_empty() {
-        ctx.system_prompt.clone()
-    } else {
-        format!("{}\n{}", ctx.system_prompt, modifier)
     }
 }
 

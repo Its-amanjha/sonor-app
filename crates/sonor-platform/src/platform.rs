@@ -82,15 +82,6 @@ impl DictationEngine {
         )
     }
 
-    /// Starts a Whisper-only engine with an explicit inference thread count.
-    pub fn spawn_with_threads(
-        model_path: PathBuf,
-        threads: NonZeroUsize,
-        clean: impl FnMut(&str, f32) -> String + Send + 'static,
-    ) -> Result<(Self, Receiver<EngineEvent>)> {
-        Self::spawn_models(None, model_path, threads, clean)
-    }
-
     /// Start with the Peel 71 MB distribution and fall back to Whisper if it cannot load.
     pub fn spawn_with_peel(
         peel_root: PathBuf,

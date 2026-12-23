@@ -9,9 +9,6 @@ license.workspace = true
 sonor-core = { path = "../sonor-core" }
 anyhow = { workspace = true }
 [target.'cfg(windows)'.dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-sonor-cleanup = { path = "../sonor-cleanup" }
 sonor-audio = { path = "../sonor-audio" }
 sonor-asr = { path = "../sonor-asr" }
 windows = { version = "0.58", features = [

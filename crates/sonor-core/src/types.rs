@@ -1,8 +1,3 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionId(pub u64);
-
 /// One recorded utterance, ready for speech recognition.
 #[derive(Debug, Clone, Default)]
 pub struct AudioClip {
@@ -17,11 +12,6 @@ pub struct AudioClip {
 pub trait AsrEngine: Send + Sync {
     fn name(&self) -> &str;
     fn transcribe(&self, clip: &AudioClip) -> anyhow::Result<String>;
-}
-
-/// A language model that rewrites text according to a system prompt.
-pub trait LlmCleaner: Send {
-    fn transform(&mut self, system_prompt: &str, text: &str) -> anyhow::Result<String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

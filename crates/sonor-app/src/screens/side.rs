@@ -113,8 +113,8 @@ fn week(app: &Sonor, t: &Theme) -> El {
             .size(24.0, 24.0)
             .radius(7.0)
             .center()
-            .fill(if used { t.sun } else { t.selected })
-            .child(text(letter).font(theme::LETTER).color(if used { t.on_sun } else { t.soft }));
+            .fill(if used { t.ink } else { t.selected })
+            .child(text(letter).font(theme::LETTER).color(if used { t.dark } else { t.soft }));
         if is_today { square.border(2.0, if used { rune::Color::WHITE } else { t.soft }) } else { square }
     });
     col()

@@ -101,16 +101,15 @@ pub fn talk_box(app: &Sonor, tail: &'static str, extras: Vec<El>, t: &Theme) -> 
         Phase::Writing => vec![say("Writing it down", t.ink)],
         Phase::Idle => vec![say("Hold", t.soft), keycap("Ctrl", t), keycap("Alt", t), say(tail, t.soft)],
     };
-    let left = if live { vec![app.wave.view(28.0, 56, t.live)] } else { extras };
-    let (fill, ink) = if live { (t.live, Color::WHITE) } else { (t.ink, t.dark) };
+    let left = if live { vec![app.wave.view(28.0, 56, t.ink)] } else { extras };
     let mic = button("talk", "Hold to talk", t)
         .size(40.0, 36.0)
         .radius(10.0)
         .center()
-        .fill(fill)
+        .fill(t.ink)
         .on_press(|_: &mut Sonor| {})
         .on_pressing_change(|app: &mut Sonor, down, tx: &mut rune::Tx| app.hold(down, tx))
-        .child(rune::icon(&icons::MIC, 20.0).color(ink));
+        .child(rune::icon(&icons::MIC, 20.0).color(t.dark));
     col()
         .key("talk-box")
         .w_full()
@@ -123,7 +122,7 @@ pub fn talk_box(app: &Sonor, tail: &'static str, extras: Vec<El>, t: &Theme) -> 
         .justify_between()
         .radius(14.0)
         .fill(t.card)
-        .border(1.0, if live { t.live } else { t.edge })
+        .border(1.0, if live { t.ink } else { t.edge })
         .child(row().key("hint").h(26.0).gap(6.0).center_y().children(hint))
         .child(
             row()

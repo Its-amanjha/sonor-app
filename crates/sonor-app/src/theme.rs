@@ -49,11 +49,6 @@ pub struct Theme {
     /// A switch that is on, and off.
     pub on: Color,
     pub off: Color,
-    /// Days you used Sonor.
-    pub sun: Color,
-    pub on_sun: Color,
-    /// Only for the microphone being open.
-    pub live: Color,
 }
 
 impl Theme {
@@ -74,9 +69,6 @@ impl Theme {
             dark: c(0x111113),
             on: c(0x4a8dff),
             off: c(0x3d3d43),
-            sun: c(0xffb938),
-            on_sun: c(0x241700),
-            live: c(0xff5f52),
         }
     }
 }

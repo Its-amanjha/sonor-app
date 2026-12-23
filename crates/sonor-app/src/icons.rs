@@ -12,7 +12,7 @@ macro_rules! icons {
 }
 
 icons! {
-    LOGO = "logo", r#"<path d="M3 10v4M7.5 6.5v11M12 3v18M16.5 7.5v9M21 10v4" stroke-width="2.7"/>"#;
+    LOGO = "logo", r#"<path d="M18 7.5C17.2 4.8 14.9 3.4 12 3.4C8.5 3.4 6 5.3 6 8C6 11 9 11.4 12 12C15 12.6 18 13 18 16C18 18.7 15.5 20.6 12 20.6C9.1 20.6 6.8 19.2 6 16.5" stroke-width="4.4"/>"#;
     MINIMIZE = "minimize", r#"<path d="M7 12h10"/>"#;
     CLOSE = "close", r#"<path d="M7 7l10 10M17 7L7 17"/>"#;
     SEARCH = "search", r#"<circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/>"#;

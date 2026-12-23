@@ -1,78 +1,34 @@
-"""Draws Sonor's icon: sound bars and an S.
+"""Packs Sonor's icon, a folded S, from sonor.svg and sonor-small.svg.
 
-Usage: python icon.py <output folder>   (needs Pillow)
-Writes sonor.ico, sonor.png (512 px) and tray.rgba (32 x 32, raw RGBA).
+Usage: python icon.py   (needs Pillow and Microsoft Edge, which draws the SVG files)
+Writes sonor.ico, sonor.png (512 px) and tray.rgba (32 x 32, raw RGBA) beside this file.
 """
 
 import io
 import struct
-import sys
+import subprocess
+import tempfile
+from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-TOP, BOTTOM = (255, 116, 98), (232, 48, 44)
-WHITE, INK = (255, 255, 255), (24, 14, 16)
-
-# The smallest sizes are drawn on their own grid, so edges land on whole pixels.
-# margin, corner, bars (left, width, half height), S (centre, width, height, stroke)
-SMALL = {
-    16: (0, 4, [(2, 2, 2), (5, 2, 4)], (11, 4.4, 7.4, 1.7)),
-    20: (0, 5, [(2, 2, 2), (6, 2, 5)], (14, 5.6, 9.6, 2.1)),
-    24: (1, 5, [(3, 2, 2), (6, 2, 5), (9, 2, 3)], (17, 6, 11, 2.3)),
-    32: (1, 7, [(4, 3, 3), (9, 3, 7), (14, 3, 4)], (23.5, 7.6, 14.6, 3)),
-}
-# The S is one stroke from its top right end: cubic curves in a box from -1 to 1.
-LETTER = [
-    ((1, -0.62), (0.72, -1), (0.35, -1), (0, -1)),
-    ((0, -1), (-0.62, -1), (-1, -0.8), (-1, -0.5)),
-    ((-1, -0.5), (-1, -0.12), (-0.5, -0.08), (0, 0)),
-    ((0, 0), (0.5, 0.08), (1, 0.12), (1, 0.5)),
-    ((1, 0.5), (1, 0.8), (0.62, 1), (0, 1)),
-    ((0, 1), (-0.35, 1), (-0.72, 1), (-1, 0.62)),
-]
+HERE = Path(__file__).resolve().parent
+EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+LARGE = 1024
+# Sizes up to this one use the drawing with a larger, thinner S.
+SMALL = 24
 
 
-def gradient(size):
-    strip = Image.new("RGB", (1, size))
-    for y in range(size):
-        t = y / (size - 1)
-        strip.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(TOP, BOTTOM)))
-    return strip.resize((size, size))
-
-
-def draw(size):
-    if size in SMALL:
-        margin, corner, bars, (centre, width, height, stroke) = SMALL[size]
-    else:
-        u = size / 256
-        margin, corner = 8 * u, 56 * u
-        bars = [(36 * u, 21 * u, 24 * u), (70 * u, 21 * u, 58 * u), (104 * u, 21 * u, 36 * u)]
-        centre, width, height, stroke = 182 * u, 60 * u, 118 * u, 24 * u
-    k = 8  # drawn 8 times larger, then reduced
-    big, mid = size * k, size / 2
-
-    def mask(boxes):
-        m = Image.new("L", (big, big), 0)
-        pen = ImageDraw.Draw(m)
-        for x0, y0, x1, y1, r in boxes:
-            pen.rounded_rectangle([x0 * k, y0 * k, x1 * k - 1, y1 * k - 1], radius=r * k, fill=255)
-        return m.resize((size, size), Image.BOX)
-
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    image.paste(gradient(size), (0, 0), mask([(margin, margin, size - margin, size - margin, corner)]))
-    round_bar = 0.5 if size > 24 else 0.25
-    image.paste(WHITE, (0, 0, size, size), mask([(x, mid - h, x + w, mid + h, w * round_bar) for x, w, h in bars]))
-    letter = Image.new("L", (big, big), 0)
-    pen, r = ImageDraw.Draw(letter), stroke / 2
-    for curve in LETTER:
-        for step in range(81):
-            t = step / 80
-            weights = ((1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t**3)
-            x = centre + width / 2 * sum(w * p[0] for w, p in zip(weights, curve))
-            y = mid + height / 2 * sum(w * p[1] for w, p in zip(weights, curve))
-            pen.ellipse([(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k], fill=255)
-    image.paste(INK, (0, 0, size, size), letter.resize((size, size), Image.BOX))
-    return image
+def render(name):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        page, shot = Path(folder, "icon.html"), Path(folder, "icon.png")
+        svg = (HERE / name).read_text(encoding="utf-8")
+        page.write_text(f"<style>body{{margin:0}}svg{{display:block;width:{LARGE}px}}</style>{svg}", encoding="utf-8")
+        subprocess.run([
+            EDGE, "--headless=new", "--disable-gpu", "--hide-scrollbars", f"--user-data-dir={folder}/edge",
+            "--default-background-color=00000000", f"--window-size={LARGE},{LARGE}", f"--screenshot={shot}", page.as_uri(),
+        ], check=True, capture_output=True)
+        return Image.open(shot).convert("RGBA").copy()
 
 
 def bitmap(image):
@@ -90,7 +46,12 @@ def bitmap(image):
     return struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, 0, 0, 0, 0, 0) + pixels + bytes(clear)
 
 
-def main(folder):
+def main():
+    large, small = render("sonor.svg"), render("sonor-small.svg")
+
+    def draw(size):
+        return (small if size <= SMALL else large).resize((size, size), Image.LANCZOS)
+
     images = []
     for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
         image = draw(size)
@@ -104,12 +65,12 @@ def main(folder):
     for size, data in images:
         table += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset + len(body))
         body += data
-    with open(f"{folder}/sonor.ico", "wb") as f:
+    with open(HERE / "sonor.ico", "wb") as f:
         f.write(struct.pack("<HHH", 0, 1, len(images)) + table + body)
-    with open(f"{folder}/tray.rgba", "wb") as f:
+    with open(HERE / "tray.rgba", "wb") as f:
         f.write(draw(32).tobytes())
-    draw(512).save(f"{folder}/sonor.png", optimize=True)
+    draw(512).save(HERE / "sonor.png", optimize=True)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()

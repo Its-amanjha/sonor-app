@@ -46,7 +46,6 @@ const FLOOR: f32 = 0.12;
 
 const FILL: u32 = 0x08080a;
 const INK: u32 = 0xf2f2f4;
-const LIVE: u32 = 0xff5f52;
 
 const WM_NEWS: u32 = WM_APP + 1;
 const EXPIRE: usize = 1;
@@ -487,7 +486,7 @@ fn paint(view: &BarView, levels: &[f32; BARS], scale: f32) -> Result<Picture> {
         for (i, level) in levels.iter().enumerate() {
             let tall = (WAVE * level).max(THICK) * scale;
             let left = start + i as f32 * 2.0 * THICK * scale;
-            picture.pill([left, (height as f32 - tall) / 2.0, THICK * scale, tall], LIVE, covered);
+            picture.pill([left, (height as f32 - tall) / 2.0, THICK * scale, tall], INK, covered);
         }
     }
     Ok(picture)

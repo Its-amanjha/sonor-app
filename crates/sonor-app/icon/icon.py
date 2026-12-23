@@ -1,4 +1,4 @@
-"""Draws Sonor's icon: a voice that becomes text at the cursor.
+"""Draws Sonor's icon: sound bars and an S.
 
 Usage: python icon.py <output folder>   (needs Pillow)
 Writes sonor.ico, sonor.png (512 px) and tray.rgba (32 x 32, raw RGBA).
@@ -13,14 +13,23 @@ from PIL import Image, ImageDraw
 TOP, BOTTOM = (255, 116, 98), (232, 48, 44)
 WHITE, INK = (255, 255, 255), (24, 14, 16)
 
-# Every size is drawn on its own grid, so edges land on whole pixels.
-# margin, corner, bars (left, width, half height), caret (left, stem, half height, foot, foot height)
+# The smallest sizes are drawn on their own grid, so edges land on whole pixels.
+# margin, corner, bars (left, width, half height), S (centre, width, height, stroke)
 SMALL = {
-    16: (0, 4, [(2, 2, 2), (5, 2, 4)], (9, 4, 2, 5, 1)),
-    20: (0, 5, [(3, 2, 2), (6, 2, 5)], (11, 6, 2, 6, 1)),
-    24: (1, 5, [(4, 2, 2), (7, 2, 5), (10, 2, 3)], (14, 6, 2, 7, 1)),
-    32: (1, 7, [(5, 3, 3), (10, 3, 7), (15, 3, 4)], (20, 7, 3, 9, 2)),
+    16: (0, 4, [(2, 2, 2), (5, 2, 4)], (11, 4.4, 7.4, 1.7)),
+    20: (0, 5, [(2, 2, 2), (6, 2, 5)], (14, 5.6, 9.6, 2.1)),
+    24: (1, 5, [(3, 2, 2), (6, 2, 5), (9, 2, 3)], (17, 6, 11, 2.3)),
+    32: (1, 7, [(4, 3, 3), (9, 3, 7), (14, 3, 4)], (23.5, 7.6, 14.6, 3)),
 }
+# The S is one stroke from its top right end: cubic curves in a box from -1 to 1.
+LETTER = [
+    ((1, -0.62), (0.72, -1), (0.35, -1), (0, -1)),
+    ((0, -1), (-0.62, -1), (-1, -0.8), (-1, -0.5)),
+    ((-1, -0.5), (-1, -0.12), (-0.5, -0.08), (0, 0)),
+    ((0, 0), (0.5, 0.08), (1, 0.12), (1, 0.5)),
+    ((1, 0.5), (1, 0.8), (0.62, 1), (0, 1)),
+    ((0, 1), (-0.35, 1), (-0.72, 1), (-1, 0.62)),
+]
 
 
 def gradient(size):
@@ -33,12 +42,12 @@ def gradient(size):
 
 def draw(size):
     if size in SMALL:
-        margin, corner, bars, (left, width, stem, half, foot) = SMALL[size]
+        margin, corner, bars, (centre, width, height, stroke) = SMALL[size]
     else:
         u = size / 256
         margin, corner = 8 * u, 56 * u
-        bars = [(40 * u, 22 * u, 24 * u), (76 * u, 22 * u, 56 * u), (112 * u, 22 * u, 34 * u)]
-        left, width, stem, half, foot = 154 * u, 60 * u, 20 * u, 70 * u, 18 * u
+        bars = [(36 * u, 21 * u, 24 * u), (70 * u, 21 * u, 58 * u), (104 * u, 21 * u, 36 * u)]
+        centre, width, height, stroke = 182 * u, 60 * u, 118 * u, 24 * u
     k = 8  # drawn 8 times larger, then reduced
     big, mid = size * k, size / 2
 
@@ -53,13 +62,16 @@ def draw(size):
     image.paste(gradient(size), (0, 0), mask([(margin, margin, size - margin, size - margin, corner)]))
     round_bar = 0.5 if size > 24 else 0.25
     image.paste(WHITE, (0, 0, size, size), mask([(x, mid - h, x + w, mid + h, w * round_bar) for x, w, h in bars]))
-    centre = left + width / 2
-    round_foot = foot / 2 if size > 32 else 0
-    image.paste(INK, (0, 0, size, size), mask([
-        (centre - stem / 2, mid - half, centre + stem / 2, mid + half, 0),
-        (left, mid - half, left + width, mid - half + foot, round_foot),
-        (left, mid + half - foot, left + width, mid + half, round_foot),
-    ]))
+    letter = Image.new("L", (big, big), 0)
+    pen, r = ImageDraw.Draw(letter), stroke / 2
+    for curve in LETTER:
+        for step in range(81):
+            t = step / 80
+            weights = ((1 - t) ** 3, 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t * t, t**3)
+            x = centre + width / 2 * sum(w * p[0] for w, p in zip(weights, curve))
+            y = mid + height / 2 * sum(w * p[1] for w, p in zip(weights, curve))
+            pen.ellipse([(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k], fill=255)
+    image.paste(INK, (0, 0, size, size), letter.resize((size, size), Image.BOX))
     return image
 
 

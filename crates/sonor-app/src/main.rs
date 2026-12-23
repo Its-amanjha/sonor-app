@@ -154,6 +154,8 @@ fn main() {
         }
     };
 
+    // The icon that `build.rs` puts into the program.
+    rune::set_app_icon_resource(1);
     let state = store.clone();
     let mut app = App::new(spec())
         .init(move || {
@@ -301,24 +303,7 @@ fn tray(handle: &AppHandle<Sonor>) -> Option<Tray> {
     tray.inspect_err(|error| eprintln!("[sonor] no tray icon: {error}")).ok()
 }
 
-/// Four white sound bars on a dark rounded square.
+/// The app icon at 32 x 32, drawn by `icon/icon.py`.
 fn tray_icon() -> TrayIcon {
-    const SIZE: i32 = 32;
-    const RADIUS: i32 = 8;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let corner = |v: i32| (RADIUS - v).max(v - (SIZE - 1 - RADIUS)).max(0);
-            let inside = corner(x).pow(2) + corner(y).pow(2) <= RADIUS * RADIUS;
-            let bar = [(6, 5), (12, 10), (18, 7), (24, 3)]
-                .iter()
-                .any(|(left, half)| (*left..left + 3).contains(&x) && (y - 16).abs() <= *half);
-            pixels.extend(match (inside, bar) {
-                (_, true) => [255, 255, 255, 255],
-                (true, false) => [20, 22, 28, 255],
-                (false, false) => [0, 0, 0, 0],
-            });
-        }
-    }
-    TrayIcon::rgba(SIZE as u32, SIZE as u32, pixels)
+    TrayIcon::rgba(32, 32, include_bytes!("../icon/tray.rgba").to_vec())
 }

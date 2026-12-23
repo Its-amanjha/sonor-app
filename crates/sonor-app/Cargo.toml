@@ -16,6 +16,10 @@ sonor-core = { path = "../sonor-core" }
 # Rune is pre-release: this commit is pinned on purpose. Update it by hand only.
 rune = { git = "https://github.com/anomalyco/rune", rev = "cbb002beab2ee9957f9bff55b2674b353d7f2fa3" }
 
+[build-dependencies]
+# Puts the icon into sonor.exe.
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 sonor-audio = { path = "../sonor-audio" }
 sonor-cleanup = { path = "../sonor-cleanup" }

@@ -1,89 +1,61 @@
-# 🎙️ Sonor
+<img src="crates/sonor-app/icon/sonor.png" width="96" alt="Sonor icon">
 
-**Sonor** is a blazing fast, 100% on-device voice dictation and acoustic velocity engine built with **Rust**, **Tauri v2**, and **Whisper**.
+# Sonor
 
-Hold your push-to-talk key (**`Ctrl + Alt`** or **`F8`**), speak naturally, and clean, formatted text instantly lands wherever your cursor is — with zero cloud latency and complete data privacy.
+Hold a key, talk, and your words appear where your cursor is. Sonor turns speech into text on your own PC. It doesn't send your voice or your text anywhere.
 
----
+Sonor is for Windows and understands English. It is written in Rust, with a [Rune](https://github.com/anomalyco/rune) window.
 
-## ✨ Features
+## What it does
 
-- ⚡ **Sub-Second Local Latency (~150ms)**: Multi-threaded AVX2/AVX-512 SIMD Whisper execution running directly on your CPU cores with zero network delay.
-- 🔒 **100% Private & Offline**: Zero audio or text ever leaves your device. Works completely on airplanes, trains, or offline environments.
-- 🎯 **Universal Push-to-Talk (`Ctrl + Alt`)**: Speak directly into any application (VS Code, Chrome, Discord, Slack, Obsidian, Terminal, etc.).
-- 📝 **In-App Scratchpad**: Distraction-free voice canvas to brain-dump long paragraphs, track live reading metrics, and export with one click.
-- 📊 **Real-Time Telemetry & Insights**: Dynamic Words-Per-Minute gauge, 16-week consistency rhythm heatmap, and foreground application usage analytics.
-- 📚 **Personal Vocabulary & Snippets**: Custom word mappings, phonetic mishear overrides, and dynamic snippet expansion (`/shrug`, `/meeting`, etc.).
-- 🎨 **Minimalist Obsidian UI**: High-end typography, emerald acoustic wave branding, and sleek dark mode overlays.
+- **Works in any app.** Hold `Ctrl + Alt` (or `F8`), talk, and let go.
+- **Tidies as you go.** It removes "um" and "uh", and writes "fifty three" as 53.
+- **Learns your words.** Save the spelling of names and terms, or a short phrase that types a longer text.
+- **Remembers what you said.** Search your past dictations, or turn history off. Audio is never saved.
+- **Stays small.** It uses about 40 to 55 MB of memory while it waits. The speech model loads when you talk, which takes it to about 220 MB, and unloads after 20 seconds.
 
----
+## Build it
 
-## 🏗️ Architecture
+You need [Rust](https://rustup.rs) 1.99 or newer, the Visual Studio C++ Build Tools, CMake and LLVM.
 
-Sonor is structured as a modular Rust workspace:
+1. Clone the repository and build:
 
-```
-crates/
-  sonor-core/        State machine, dictionary, telemetry, and snippet expansion
-  sonor-audio/       CPAL low-latency microphone capture & 16kHz resampling
-  sonor-asr/         whisper.cpp engine bindings with SIMD acceleration
-  sonor-cleanup/     Deterministic rules, punctuation gates, and LLM transform adapters
-  sonor-llm-worker/  Local SmolLM2 GGUF worker via llama.cpp
-src-tauri/           Native Windows Win32 keyboard hooks, SendInput injection & Tauri IPC
-ui/                  React 18 + TypeScript + Vite modern dashboard and floating overlay
-```
-
----
-
-## 🚀 Getting Started
-
-### Prerequisites
-- **Node.js** (v18+)
-- **Rust** (stable toolchain)
-- **C++ Build Tools** (MSVC on Windows / Xcode on macOS)
-
-### Quick Start
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/your-username/sonor.git
-   cd sonor
+   ```
+   git clone https://github.com/Its-amanjha/sonor-app
+   cd sonor-app
+   cargo build --release -p sonor-app
    ```
 
-2. **Install frontend dependencies**:
-   ```bash
-   cd ui
-   npm install
-   cd ..
+2. Download the speech model, [Peel Listen 1](https://huggingface.co/BananaPeelLabs/peel-listen-1) (71 MB version), into `%APPDATA%\Sonor\models\peel-listen-1`:
+
+   ```
+   peel-listen-1\
+     bpe.vocab
+     71mb\
+       encoder.int8.onnx
+       decoder.int8.onnx
+       joiner.int8.onnx
+       tokens.txt
    ```
 
-3. **Download Models**:
-   Place the Whisper ASR and SmolLM2 GGUF models in your local App Data directory:
-   * **Whisper ASR**: `%APPDATA%\Sonor\models\ggml-base.en.bin`
-   * **SmolLM2 LLM**: `%APPDATA%\Sonor\models\SmolLM2-1.7B-Instruct-Q4_K_M.gguf`
+3. Run `target\release\sonor.exe`. Keep the `.dll` files that the build puts beside it.
 
-4. **Run in Development Mode**:
-   ```bash
-   npx @tauri-apps/cli dev
-   ```
+If Peel can't load, Sonor uses a Whisper model such as `ggml-base.en.bin` from `%APPDATA%\Sonor\models`.
 
-5. **Build Release Binary**:
-   ```bash
-   npx @tauri-apps/cli build
-   ```
+## The code
 
----
+| Folder | What it holds |
+|---|---|
+| `crates/sonor-app` | The window, floating bar, tray icon and settings |
+| `crates/sonor-platform` | The hotkey, the dictation engine and pasting |
+| `crates/sonor-audio` | The microphone |
+| `crates/sonor-asr` | The speech models: Peel Listen 1 and Whisper |
+| `crates/sonor-cleanup` | Filler words, numbers and the order of the text steps |
+| `crates/sonor-core` | Saved settings, history, words and shortcuts |
+| `bench` | Speed and accuracy tests |
 
-## ⌨️ Controls & Shortcuts
+Run the tests with `cargo test --workspace`.
 
-| Action | Shortcut | Description |
-| :--- | :--- | :--- |
-| **Push-to-Talk** | `Ctrl + Alt` | Hold to speak, release to insert text |
-| **Alternative Hotkey** | `F8` | Single-key push-to-talk toggle |
-| **Open Hub** | System Tray / Taskbar | Access Insights, Scratchpad, Snippets, and Dictionary |
+## License
 
----
-
-## 📄 License
-
-MIT License. Designed and built with high-velocity engineering.
+MIT. The Geist font is under the SIL Open Font License, and the number rules in `crates/sonor-cleanup/src/numbers.rs` come from Peel Listen 1 under Apache 2.0.
